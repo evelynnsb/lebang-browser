@@ -1,6 +1,7 @@
 import Foundation
 import WebKit
 import AVFoundation
+import UIKit
 
 @MainActor
 final class BrowserStore: NSObject, ObservableObject {
@@ -15,8 +16,20 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var isLoading = false
     @Published var progress: Double = 0
     @Published var sniffedVideos: [String] = []
+    @Published var loadError: String?
+    @Published var failedURLString: String?
 
     private var webViews: [UUID: WKWebView] = [:]
+    private var httpRetried: Set<String> = []
+    private static let sharedProcessPool = WKProcessPool()
+
+    /// 仿 iPhone Safari 的 UA，避免站点拦截默认 WKWebView UA
+    static var safariUserAgent: String {
+        let v = UIDevice.current.systemVersion
+        let osVer = v.replacingOccurrences(of: ".", with: "_")
+        let major = v.split(separator: ".").first.map(String.init) ?? "17"
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(osVer) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).0 Mobile/15E148 Safari/604.1"
+    }
     private var observations: [UUID: [NSKeyValueObservation]] = [:]
 
     override init() {
@@ -49,12 +62,24 @@ final class BrowserStore: NSObject, ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
+        config.processPool = Self.sharedProcessPool
+        config.websiteDataStore = .default()
+        // 不要把 http 站点强制升级 https，很多直播站只有 http 或证书有问题
+        config.upgradeKnownHostsToHTTPS = false
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences.preferredContentMode = .mobile
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
         let ucc = WKUserContentController()
         ucc.add(WeakScriptHandler(delegate: self), name: "lebang")
         config.userContentController = ucc
         let w = WKWebView(frame: .zero, configuration: config)
         w.navigationDelegate = self
+        w.uiDelegate = self
+        w.customUserAgent = Self.safariUserAgent
         w.allowsBackForwardNavigationGestures = true
+        w.allowsLinkPreview = true
         webViews[tab.id] = w
         installScripts(into: w)
         observations[tab.id] = [
@@ -83,17 +108,41 @@ final class BrowserStore: NSObject, ObservableObject {
     var activeWebView: WKWebView? { activeTabID.flatMap { webViews[$0] } }
 
     func navigate(_ input: String) {
-        let text = input.trimmingCharacters(in: .whitespaces)
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let w = activeWebView else { return }
+        loadError = nil; failedURLString = nil
         let url: URL?
-        if text.contains("://") { url = URL(string: text) }
-        else if text.contains("."), !text.contains(" ") { url = URL(string: "https://\(text)") }
-        else {
+        if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") {
+            url = Self.makeURL(text)
+        } else if !text.contains(" "),
+                  text.contains(".") || text.contains(":") || text.lowercased().hasPrefix("localhost") {
+            url = Self.makeURL("https://\(text)")
+        } else {
             let q = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
             url = URL(string: "https://www.google.com/search?q=\(q)")
         }
         if let url { w.load(URLRequest(url: url)) }
     }
+
+    /// URL(string:) 对中文/空格等非法字符返回 nil，先百分号编码再试
+    static func makeURL(_ s: String) -> URL? {
+        if let u = URL(string: s) { return u }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: ":/@#%")
+        guard let enc = s.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: enc)
+    }
+
+    func retryFailed(useHTTP: Bool = false) {
+        guard let s = failedURLString, let w = activeWebView else { return }
+        var target = s
+        if useHTTP, target.hasPrefix("https://") {
+            target = "http://" + target.dropFirst("https://".count)
+        }
+        loadError = nil; failedURLString = nil
+        if let url = Self.makeURL(target) { w.load(URLRequest(url: url)) }
+    }
+    func dismissLoadError() { loadError = nil; failedURLString = nil }
     func goBack() { activeWebView?.goBack() }
     func goForward() { activeWebView?.goForward() }
     func reload() { activeWebView?.reload() }
@@ -218,6 +267,65 @@ final class BrowserStore: NSObject, ObservableObject {
 }
 
 extension BrowserStore: WKNavigationDelegate {
+    nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+        let scheme = (url.scheme ?? "").lowercased()
+        if ["http", "https", "about", "blob", "data", "file"].contains(scheme) {
+            // target=_blank：WKWebView 默认不处理，点击没反应，改为当前标签打开
+            if navigationAction.targetFrame == nil, scheme.hasPrefix("http") {
+                decisionHandler(.cancel)
+                Task { @MainActor in webView.load(URLRequest(url: url)) }
+                return
+            }
+            decisionHandler(.allow)
+            return
+        }
+        // tel/mailto/第三方 App scheme：交给系统打开，不让页面白屏或崩
+        decisionHandler(.cancel)
+        Task { @MainActor in
+            if UIApplication.shared.canOpenURL(url) {
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // 下载类响应（附件/无法显示的 MIME）：转 WKDownload，避免白屏
+        let isAttachment = (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")?.contains("attachment") ?? false
+        if navigationResponse.canShowMIMEType && !isAttachment {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.download)
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        Task { @MainActor in download.delegate = self }
+    }
+    nonisolated func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        Task { @MainActor in download.delegate = self }
+    }
+
+    /// SSL 证书过期/自签的站点也放行（直播站常见），否则直接打不开
+    nonisolated func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                             completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        Task { @MainActor in
+            if webView === self.activeWebView { self.loadError = nil; self.failedURLString = nil }
+        }
+    }
+
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             self.syncTab(from: webView)
@@ -227,6 +335,108 @@ extension BrowserStore: WKNavigationDelegate {
                 self.save()
             }
         }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleLoadFailure(webView, error: error)
+    }
+    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleLoadFailure(webView, error: error)
+    }
+
+    nonisolated private func handleLoadFailure(_ webView: WKWebView, error: Error) {
+        let nsError = error as NSError
+        // -999 是主动取消（跳转/新窗口接管），不算失败
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+        let failing = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
+        Task { @MainActor in
+            // https 打不开先自动降级 http 重试一次
+            if let f = failing, f.hasPrefix("https://"), !self.httpRetried.contains(f) {
+                self.httpRetried.insert(f)
+                let httpURL = "http://" + f.dropFirst("https://".count)
+                if let url = Self.makeURL(httpURL) {
+                    webView.load(URLRequest(url: url))
+                    return
+                }
+            }
+            if webView === self.activeWebView {
+                self.failedURLString = failing ?? webView.url?.absoluteString
+                self.loadError = "页面加载失败：\(nsError.localizedDescription)"
+            }
+        }
+    }
+}
+
+extension BrowserStore: WKDownloadDelegate {
+    nonisolated func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                              suggestedFilename: String,
+                              completionHandler: @escaping (URL?) -> Void) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        completionHandler(docs?.appendingPathComponent(suggestedFilename))
+    }
+    nonisolated func downloadDidFinish(_ download: WKDownload) {
+        Task { @MainActor in self.loadError = "下载完成，已保存到 App 的文稿目录" }
+    }
+    nonisolated func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        Task { @MainActor in self.loadError = "下载失败：\(error.localizedDescription)" }
+    }
+}
+
+extension BrowserStore: WKUIDelegate {
+    /// window.open：默认不实现就完全没反应，改为当前标签打开
+    nonisolated func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                             for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(), scheme.hasPrefix("http") {
+            Task { @MainActor in webView.load(URLRequest(url: url)) }
+        }
+        return nil
+    }
+
+    nonisolated func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                             initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        Task { @MainActor in
+            self.presentJSAlert(title: nil, message: message, confirmTitle: "好") { _ in completionHandler() }
+        }
+    }
+    nonisolated func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                             initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor in
+            self.presentJSAlert(title: nil, message: message, confirmTitle: "确定", cancelTitle: "取消") { completionHandler($0) }
+        }
+    }
+    nonisolated func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                             defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                             completionHandler: @escaping (String?) -> Void) {
+        Task { @MainActor in
+            guard let vc = Self.topViewController() else { completionHandler(nil); return }
+            let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+            alert.addTextField { $0.text = defaultText }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+            alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+                completionHandler(alert.textFields?.first?.text)
+            })
+            vc.present(alert, animated: true)
+        }
+    }
+
+    @MainActor private func presentJSAlert(title: String?, message: String, confirmTitle: String,
+                                           cancelTitle: String? = nil, completion: @escaping (Bool) -> Void) {
+        guard let vc = Self.topViewController() else { completion(false); return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        if let cancelTitle {
+            alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { _ in completion(false) })
+        }
+        alert.addAction(UIAlertAction(title: confirmTitle, style: .default) { _ in completion(true) })
+        vc.present(alert, animated: true)
+    }
+
+    @MainActor static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+        var vc = scene?.keyWindow?.rootViewController
+        while let presented = vc?.presentedViewController { vc = presented }
+        return vc
     }
 }
 

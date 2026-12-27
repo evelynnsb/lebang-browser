@@ -24,6 +24,33 @@ struct ContentView: View {
                                 .progressViewStyle(.linear)
                                 .tint(.blue)
                         }
+                        if let err = store.loadError {
+                            VStack(spacing: 12) {
+                                Image(systemName: "wifi.exclamationmark")
+                                    .font(.largeTitle).foregroundStyle(.secondary)
+                                Text(err).font(.subheadline)
+                                    .multilineTextAlignment(.center)
+                                if let f = store.failedURLString {
+                                    Text(f).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(2).multilineTextAlignment(.center)
+                                }
+                                HStack(spacing: 12) {
+                                    if store.failedURLString != nil {
+                                        Button("重试") { store.retryFailed() }
+                                            .buttonStyle(.borderedProminent)
+                                        if store.failedURLString?.hasPrefix("https://") == true {
+                                            Button("用 http 重试") { store.retryFailed(useHTTP: true) }
+                                                .buttonStyle(.bordered)
+                                        }
+                                    }
+                                    Button("关闭") { store.dismissLoadError() }
+                                        .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(24)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(.systemBackground))
+                        }
                     }
                     bottomBar
                 }

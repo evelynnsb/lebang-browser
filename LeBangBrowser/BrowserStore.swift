@@ -17,6 +17,9 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var progress: Double = 0
     @Published var sniffedVideos: [String] = []
     @Published var loadError: String?
+    @Published var barCompact = false
+    static let startPageURL = "about:home"
+    private var lastScrollY: CGFloat = 0
     @Published var failedURLString: String?
 
     private var webViews: [UUID: WKWebView] = [:]
@@ -42,7 +45,7 @@ final class BrowserStore: NSObject, ObservableObject {
     var activeTab: BrowserTab? { tabs.first { $0.id == activeTabID } }
 
     // MARK: - Tabs
-    func newTab(urlString: String = "https://www.google.com") {
+    func newTab(urlString: String = BrowserStore.startPageURL) {
         let t = BrowserTab(urlString: urlString)
         tabs.append(t); activeTabID = t.id; save()
     }
@@ -53,7 +56,7 @@ final class BrowserStore: NSObject, ObservableObject {
         if activeTabID == id { activeTabID = tabs.last?.id }
         save()
     }
-    func selectTab(_ id: UUID) { activeTabID = id; refreshNavState() }
+    func selectTab(_ id: UUID) { activeTabID = id; barCompact = false; refreshNavState() }
 
     // MARK: - WebView
     func webView(for tab: BrowserTab) -> WKWebView {
@@ -90,7 +93,22 @@ final class BrowserStore: NSObject, ObservableObject {
             w.observe(\.title, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.syncTab(from: v) } },
             w.observe(\.url, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.syncTab(from: v) } }
         ]
-        if let url = URL(string: tab.urlString) { w.load(URLRequest(url: url)) }
+        // 起始页不加载网页，由 SwiftUI StartPageView 显示
+        w.scrollView.keyboardDismissMode = .onDrag
+        observations[tab.id, default: []].append(
+            w.scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak w] sv, _ in
+                let y = sv.contentOffset.y
+                Task { @MainActor in
+                    guard let self, let w, w === self.activeWebView else { return }
+                    // 向下滚缩小地址栏（仿 Safari），回顶部/上滚恢复
+                    if y > 120 && y > self.lastScrollY + 8 { self.barCompact = true }
+                    else if y < 40 || y < self.lastScrollY - 24 { self.barCompact = false }
+                    self.lastScrollY = y
+                }
+            })
+        if tab.urlString != Self.startPageURL, let url = URL(string: tab.urlString) {
+            w.load(URLRequest(url: url))
+        }
         return w
     }
 
@@ -109,7 +127,8 @@ final class BrowserStore: NSObject, ObservableObject {
 
     func navigate(_ input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, let w = activeWebView else { return }
+        guard !text.isEmpty, let tab = activeTab else { return }
+        let w = webView(for: tab)
         loadError = nil; failedURLString = nil
         let url: URL?
         if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") {
@@ -146,6 +165,7 @@ final class BrowserStore: NSObject, ObservableObject {
     func goBack() { activeWebView?.goBack() }
     func goForward() { activeWebView?.goForward() }
     func reload() { activeWebView?.reload() }
+    func stopLoading() { activeWebView?.stopLoading() }
 
     // MARK: - Scripts
     func installScripts(into w: WKWebView) {

@@ -4,7 +4,7 @@ import CoreGraphics
 
 struct BrowserTab: Identifiable, Codable, Equatable {
     var id = UUID()
-    var urlString: String = "https://www.google.com"
+    var urlString: String = "about:home"
     var title: String = "新标签页"
 }
 

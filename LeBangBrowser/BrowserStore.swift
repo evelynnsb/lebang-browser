@@ -278,7 +278,7 @@ final class BrowserStore: NSObject, ObservableObject {
 
     /// MSE/blob 直播（如 JRKAN）的 video.src 是 blob:，拿不到直链；
     /// 必须在 documentStart 拦截 fetch/XHR，记录页面请求的 .m3u8/.mp4 直链上报。
-    static let snifferJS = """
+    static let snifferJS = #"""
     (function(){
       if (window.__lebangSniffer) return; window.__lebangSniffer = true;
       var seen = {};
@@ -370,7 +370,7 @@ final class BrowserStore: NSObject, ObservableObject {
         return Object.keys(seen).length;
       };
     })();
-    """
+    """#
 
 
     func collectVideos(completion: @escaping () -> Void) {

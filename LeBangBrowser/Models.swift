@@ -118,7 +118,7 @@ final class FloatingWindow: ObservableObject, Identifiable {
         self.title = title
         self.position = CGPoint(x: 170 + CGFloat(index % 3) * 22, y: 240 + CGFloat(index % 4) * 34)
         // 直播 m3u8 普遍校验 Referer/UA，不带头 AVPlayer 会 403 黑屏
-        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 4
         self.player = AVPlayer(playerItem: item)

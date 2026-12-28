@@ -228,10 +228,19 @@ final class FloatingWindow: ObservableObject, Identifiable {
     @Published var isReady = false
     @Published var rate: Float = 1.0
     @Published var aspectMode: VideoAspectMode = .fit
+    // 进度条状态（小窗/全屏共用，每窗独立）
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0        // 0 = 未知/直播
+    @Published var bufferedEnd: Double = 0
+    @Published var isLive = false
+    var isScrubbing = false                    // 拖动进度条中，定时刷新不覆盖显示
     static let rates: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
     let player: AVPlayer
     private var statusObservation: NSKeyValueObservation?
+    private var loadedObservation: NSKeyValueObservation?
     private var failObserver: NSObjectProtocol?
+    private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
 
     init(url: URL, title: String, index: Int, headers: [String: String] = [:]) {
         self.url = url
@@ -261,12 +270,67 @@ final class FloatingWindow: ObservableObject, Identifiable {
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor in self?.errorMessage = "播放中断：\(err?.localizedDescription ?? "网络错误")" }
         }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isPlaying = false
+                if self.duration > 0 { self.currentTime = self.duration }
+            }
+        }
+        loadedObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateTimes() }
+        }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.updateTimes() }
+        }
         player.play()
+    }
+    /// 刷新进度/时长/缓冲/直播判定；拖动进度条时不覆盖当前时间显示
+    func updateTimes() {
+        guard let item = player.currentItem else { return }
+        let dur = item.duration
+        if dur.isNumeric, dur.seconds.isFinite, dur.seconds > 0 {
+            if duration != dur.seconds { duration = dur.seconds }
+            if isLive { isLive = false }
+        } else if item.status == .readyToPlay {
+            // duration indefinite/NaN = 直播流
+            if !isLive { isLive = true }
+            if duration != 0 { duration = 0 }
+        }
+        let ranges = item.loadedTimeRanges.map { $0.timeRangeValue }
+        let buffered = ranges.map { $0.start.seconds + $0.duration.seconds }
+            .filter { $0.isFinite }.max() ?? 0
+        let capped = duration > 0 ? min(buffered, duration) : buffered
+        if abs(bufferedEnd - capped) > 0.1 { bufferedEnd = capped }
+        if !isScrubbing {
+            let cur = player.currentTime().seconds
+            if cur.isFinite, abs(currentTime - cur) > 0.05 { currentTime = max(0, cur) }
+        }
+    }
+    /// 跳转到指定秒数（点按/拖动进度条松手时调用）
+    func seek(to seconds: Double) {
+        guard duration > 0, seconds.isFinite else { return }
+        let target = min(max(0, seconds), duration)
+        currentTime = target
+        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isPlaying { self.player.playImmediately(atRate: self.rate) }
+                self.updateTimes()
+            }
+        }
     }
     func toggleMute() { isMuted.toggle(); player.isMuted = isMuted }
     func togglePlay() {
         isPlaying.toggle()
-        if isPlaying { player.playImmediately(atRate: rate) } else { player.pause() }
+        if isPlaying {
+            if duration > 0, currentTime >= duration - 0.5 { seek(to: 0) }
+            player.playImmediately(atRate: rate)
+        } else { player.pause() }
     }
     /// 循环切换倍速：0.5 → 1 → 1.25 → 1.5 → 2
     func cycleRate() {
@@ -279,7 +343,10 @@ final class FloatingWindow: ObservableObject, Identifiable {
     }
     func close() {
         statusObservation?.invalidate(); statusObservation = nil
+        loadedObservation?.invalidate(); loadedObservation = nil
+        if let timeObserver { player.removeTimeObserver(timeObserver); self.timeObserver = nil }
         if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         player.pause(); player.replaceCurrentItem(with: nil)
     }
 }

@@ -237,7 +237,10 @@ private struct FloatingVideoArea: View, Equatable {
                     .frame(width: window.size.width, height: window.size.height)
             }
 
-            HStack(spacing: 14) {
+            VStack(spacing: 2) {
+                PlaybackProgressBar(window: window,
+                                    showTimes: window.size.width >= 220)
+                HStack(spacing: 14) {
                 Button { window.togglePlay() } label: {
                     Image(systemName: window.isPlaying ? "pause.fill" : "play.fill")
                 }
@@ -282,13 +285,134 @@ private struct FloatingVideoArea: View, Equatable {
                                 lastPan = panOffset
                             }
                     )
+                }
             }
             .foregroundStyle(.white)
-            .padding(8)
+            .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 6)
             .frame(width: window.size.width)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+            .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
         }
         .frame(width: window.size.width, height: window.size.height)
+    }
+}
+
+// MARK: - 进度条（小窗/全屏共用）：已播+缓冲+拖柄，可拖动/点按 seek，直播显示标记
+private struct PlaybackProgressBar: View {
+    @ObservedObject var window: FloatingWindow
+    var showTimes: Bool = true
+    @State private var scrubFraction: Double? = nil
+    @State private var livePulse = false
+
+    private var duration: Double { window.duration }
+    private var displayTime: Double {
+        if let f = scrubFraction, duration > 0 { return f * duration }
+        return window.currentTime
+    }
+    private var playedFraction: Double {
+        if window.isLive { return 1 }
+        if let f = scrubFraction { return f }
+        guard duration > 0 else { return 0 }
+        return min(1, max(0, window.currentTime / duration))
+    }
+    private var bufferedFraction: Double {
+        guard duration > 0 else { return window.isLive ? 1 : 0 }
+        return min(1, max(0, window.bufferedEnd / duration))
+    }
+
+    static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded())
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%d:%02d", m, s)
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.25))
+                        .frame(height: 4)
+                    Capsule().fill(Color.white.opacity(0.45))
+                        .frame(width: w * bufferedFraction, height: 4)
+                    Capsule().fill(window.isLive ? Color.red : Color.white)
+                        .frame(width: w * playedFraction, height: 4)
+                        .opacity(window.isLive && livePulse ? 0.45 : 1)
+                    if !window.isLive {
+                        Circle().fill(Color.white)
+                            .frame(width: scrubFraction != nil ? 16 : 12,
+                                   height: scrubFraction != nil ? 16 : 12)
+                            .shadow(color: .black.opacity(0.4), radius: 2)
+                            .offset(x: min(max(0, w * playedFraction - 6), w - 12))
+                    }
+                    if let f = scrubFraction, duration > 0 {
+                        Text(Self.formatTime(f * duration))
+                            .font(.caption2.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .offset(x: min(max(0, w * f - 22), max(0, w - 44)), y: -22)
+                    }
+                }
+                .frame(width: w, height: 24)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            guard !window.isLive, duration > 0 else { return }
+                            window.isScrubbing = true
+                            scrubFraction = min(1, max(0, v.location.x / w))
+                        }
+                        .onEnded { v in
+                            guard !window.isLive, duration > 0 else {
+                                scrubFraction = nil; window.isScrubbing = false; return
+                            }
+                            let f = min(1, max(0, v.location.x / w))
+                            scrubFraction = nil
+                            window.isScrubbing = false
+                            window.seek(to: f * duration)
+                        }
+                )
+            }
+            .frame(height: 24)
+            if showTimes {
+                HStack(spacing: 6) {
+                    if window.isLive {
+                        Text("直播")
+                            .font(.caption2.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Color.red, in: Capsule())
+                        Text(Self.formatTime(window.currentTime))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+                        Spacer(minLength: 0)
+                    } else {
+                        Text(Self.formatTime(displayTime))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text(Self.formatTime(duration))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if window.isLive {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    livePulse = true
+                }
+            }
+        }
+        .onChange(of: window.isLive) { _, live in
+            if live {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    livePulse = true
+                }
+            } else {
+                livePulse = false
+            }
+        }
     }
 }
 
@@ -395,6 +519,9 @@ private struct FullscreenControls: View, Equatable {
                 }
             }
             Spacer()
+            PlaybackProgressBar(window: window, showTimes: true)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
             HStack(spacing: 22) {
                 Button { window.togglePlay() } label: {
                     Image(systemName: window.isPlaying ? "pause.fill" : "play.fill")

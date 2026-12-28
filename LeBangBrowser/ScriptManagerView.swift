@@ -9,7 +9,7 @@ struct ScriptManagerView: View {
         NavigationStack {
             List {
                 if store.scripts.isEmpty {
-                    Text("还没有脚本。点右上角 + 粘贴油猴脚本（带 ==UserScript== 头），保存后刷新页面生效。")
+                    Text("还没有脚本。在 GreasyFork 等网站点「安装此脚本」会自动弹出安装确认；也可以点右上角 + 手动粘贴。")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(store.scripts) { s in
@@ -83,6 +83,85 @@ struct ScriptEditorView: View {
                         }
                     }
                 }
+        }
+    }
+}
+
+/// 点 GreasyFork「安装此脚本」后弹出的安装确认页
+struct ScriptInstallView: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) var dismiss
+    let pending: PendingScriptInstall
+    @State private var showCode = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(pending.name).font(.title3.bold())
+                        if !pending.scriptDescription.isEmpty {
+                            Text(pending.scriptDescription)
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            if !pending.version.isEmpty {
+                                Label(pending.version, systemImage: "tag")
+                            }
+                            if !pending.author.isEmpty {
+                                Label(pending.author, systemImage: "person")
+                            }
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                        if pending.existingScriptID != nil {
+                            Label("已安装过，点安装将更新到此版本", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section("作用范围") {
+                    if pending.matches.isEmpty {
+                        Text("*://*/*（所有网站）").font(.footnote.monospaced())
+                    } else {
+                        ForEach(pending.matches, id: \.self) { m in
+                            Text(m).font(.footnote.monospaced()).lineLimit(2)
+                        }
+                    }
+                }
+                if !pending.grants.isEmpty {
+                    Section("权限") {
+                        ForEach(pending.grants, id: \.self) { g in
+                            Text(g).font(.footnote.monospaced())
+                        }
+                    }
+                }
+                Section("来源") {
+                    Text(pending.sourceURLString)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                }
+                Section {
+                    Button(showCode ? "收起源码" : "查看源码") { showCode.toggle() }
+                    if showCode {
+                        Text(pending.code)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle(pending.existingScriptID != nil ? "更新脚本" : "安装脚本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { store.dismissPendingScript(); dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(pending.existingScriptID != nil ? "更新" : "安装") {
+                        store.installPendingScript(); dismiss()
+                    }
+                    .bold()
+                }
+            }
         }
     }
 }

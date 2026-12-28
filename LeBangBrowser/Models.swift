@@ -45,19 +45,62 @@ struct UserScript: Identifiable, Codable, Equatable {
     var name: String = "未命名脚本"
     var code: String = ""
     var enabled: Bool = true
+    /// 自动安装时的来源 URL（GreasyFork 等），用于更新时识别同一脚本
+    var sourceURLString: String? = nil
 
     var matches: [String] { Self.metaValues(code, key: "match") + Self.metaValues(code, key: "include") }
+    var excludes: [String] { Self.metaValues(code, key: "exclude") + Self.metaValues(code, key: "exclude-match") }
+    var grants: [String] { Self.metaValues(code, key: "grant") }
+    var version: String { Self.metaValues(code, key: "version").first ?? "" }
+    var scriptDescription: String { Self.metaValues(code, key: "description").first ?? "" }
+    var author: String { Self.metaValues(code, key: "author").first ?? "" }
+    var namespace: String { Self.metaValues(code, key: "namespace").first ?? "" }
     var runAtDocumentStart: Bool {
         (Self.metaValues(code, key: "run-at").first ?? "").contains("document-start")
     }
+    /// 只解析 ==UserScript== 头部块，避免正文里 // @name 之类误判
+    static func metaBlock(_ code: String) -> String {
+        guard let start = code.range(of: "==UserScript=="),
+              let end = code.range(of: "==/UserScript==", range: start.upperBound..<code.endIndex) else {
+            return String(code.prefix(8000))
+        }
+        return String(code[start.upperBound..<end.lowerBound])
+    }
     static func metaValues(_ code: String, key: String) -> [String] {
-        code.components(separatedBy: .newlines).compactMap { line in
+        metaBlock(code).components(separatedBy: .newlines).compactMap { line in
             let t = line.trimmingCharacters(in: .whitespaces)
-            guard t.hasPrefix("// @\(key)") else { return nil }
+            // 兼容 // @name:zh-CN 这种本地化键：只取无后缀的
+            guard t.hasPrefix("// @\(key) ") || t.hasPrefix("// @\(key)\t") || t == "// @\(key)" else { return nil }
             return String(t.dropFirst(4 + key.count)).trimmingCharacters(in: .whitespaces)
         }
     }
     static func parsedName(_ code: String) -> String? { metaValues(code, key: "name").first }
+    static func isUserScriptCode(_ code: String) -> Bool {
+        code.contains("==UserScript==") && code.contains("==/UserScript==")
+    }
+}
+
+/// 点 .user.js 链接后下载解析、待用户确认安装的脚本
+struct PendingScriptInstall: Identifiable, Equatable {
+    var id = UUID()
+    var code: String
+    var sourceURLString: String
+    var existingScriptID: UUID? = nil   // 已装过同名/同源脚本时为更新
+    var name: String { UserScript.parsedName(code) ?? "未命名脚本" }
+    var version: String { UserScript.metaValues(code, key: "version").first ?? "" }
+    var scriptDescription: String { UserScript.metaValues(code, key: "description").first ?? "" }
+    var author: String { UserScript.metaValues(code, key: "author").first ?? "" }
+    var matches: [String] {
+        UserScript.metaValues(code, key: "match") + UserScript.metaValues(code, key: "include")
+    }
+    var grants: [String] { UserScript.metaValues(code, key: "grant") }
+}
+
+/// GM_registerMenuCommand 注册的菜单项（显示在页面菜单里）
+struct ScriptMenuCommand: Identifiable, Equatable {
+    var id: String          // JS 侧回调 id
+    var title: String
+    var scriptName: String
 }
 
 /// glob (*://*.example.com/*) 转正则字符串

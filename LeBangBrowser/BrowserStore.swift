@@ -2,6 +2,7 @@ import Foundation
 import WebKit
 import AVFoundation
 import UIKit
+import UserNotifications
 
 @MainActor
 final class BrowserStore: NSObject, ObservableObject {
@@ -10,6 +11,12 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var bookmarks: [Bookmark] = []
     @Published var history: [HistoryItem] = []
     @Published var scripts: [UserScript] = []
+    @Published var pendingScriptInstall: PendingScriptInstall?
+    @Published var scriptInstallError: String?
+    @Published var scriptMenuCommands: [ScriptMenuCommand] = []
+    var gmXHRTasks: [String: URLSessionDataTask] = [:]
+    var gmValues: [String: [String: Any]] = [:]
+    private var fetchingScriptURLs: Set<String> = []
     @Published var floatingWindows: [FloatingWindow] = []
     @Published var canGoBack = false
     @Published var canGoForward = false
@@ -28,7 +35,7 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var failedURLString: String?
     @Published var downloads: [DownloadItem] = []
     @Published var adBlockEnabled = UserDefaults.standard.object(forKey: "adBlock") as? Bool ?? true
-    @Published var darkWebEnabled = UserDefaults.standard.object(forKey: "darkWeb") as? Bool ?? true
+    @Published var forceLightEnabled = UserDefaults.standard.object(forKey: "forceLight") as? Bool ?? true
     @Published var webRate: Double = 1.0
     @Published var desktopMode = false
     @Published var tabSnapshots: [UUID: UIImage] = [:]
@@ -56,6 +63,7 @@ final class BrowserStore: NSObject, ObservableObject {
     override init() {
         super.init()
         load()
+        loadGMValues()
         if tabs.isEmpty { tabs = [BrowserTab()] }
         activeTabID = tabs.first?.id
         compileAdRules()
@@ -135,6 +143,8 @@ final class BrowserStore: NSObject, ObservableObject {
         let w = WKWebView(frame: .zero, configuration: config)
         w.navigationDelegate = self
         w.uiDelegate = self
+        // 强制浅色：让网页的 prefers-color-scheme 判定为 light
+        w.overrideUserInterfaceStyle = forceLightEnabled ? .light : .unspecified
         w.customUserAgent = desktopMode ? Self.desktopUserAgent : Self.safariUserAgent
         if adBlockEnabled, let list = adRuleList { ucc.add(list) }
         w.allowsBackForwardNavigationGestures = true
@@ -261,7 +271,13 @@ final class BrowserStore: NSObject, ObservableObject {
             let q = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
             url = URL(string: "https://www.google.com/search?q=\(q)")
         }
-        if let url { w.load(URLRequest(url: url)) }
+        if let url {
+            if Self.isUserScriptURL(url) {
+                fetchScriptInstall(url: url, referer: activeTab?.urlString)
+            } else {
+                w.load(URLRequest(url: url))
+            }
+        }
     }
 
     /// URL(string:) 对中文/空格等非法字符返回 nil，先百分号编码再试
@@ -294,25 +310,51 @@ final class BrowserStore: NSObject, ObservableObject {
         ucc.removeAllUserScripts()
         ucc.addUserScript(WKUserScript(source: Self.gmShim + Self.snifferJS,
                                        injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        ucc.addUserScript(WKUserScript(source: Self.darkAndRateJS(enabled: darkWebEnabled, rate: webRate),
-                                       injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: Self.lightAndRateJS(enabled: forceLightEnabled, rate: webRate),
+                                       injectionTime: .atDocumentStart, forMainFrameOnly: false))
         for s in scripts where s.enabled {
             let patterns = s.matches.isEmpty ? ["*://*/*"] : s.matches
-            let regexes = patterns.map { globToRegex($0) }
-            let json = (try? JSONSerialization.data(withJSONObject: regexes))
-                .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+            let matchJSON = Self.jsonString(patterns.map { globToRegex($0) })
+            let excludeJSON = Self.jsonString(s.excludes.map { globToRegex($0) })
+            let info: [String: Any] = [
+                "name": s.name, "version": s.version, "description": s.scriptDescription,
+                "author": s.author, "namespace": s.namespace,
+                "matches": s.matches, "includes": s.matches,
+                "excludes": s.excludes, "grant": s.grants,
+                "runAt": s.runAtDocumentStart ? "document-start" : "document-end"
+            ]
+            let infoJSON = Self.jsonString(info)
+            let valuesJSON = Self.jsonString(gmValues[s.id.uuidString] ?? [:])
             let wrapped = """
-            (function(){ try {
-              var pats = \(json);
-              var ok = pats.some(function(p){ return new RegExp(p).test(location.href); });
-              if (!ok) return;
-              \(s.code)
-            } catch(e){ console.log('[LeBang script error]', e); } })();
+            (function(){
+              var __pats = \(matchJSON), __ex = \(excludeJSON);
+              if (!__pats.some(function(p){ return new RegExp(p).test(location.href); })) return;
+              if (__ex.some(function(p){ return new RegExp(p).test(location.href); })) return;
+              var __api = window.__lebangGM.make("\(s.id.uuidString)", \(infoJSON), \(valuesJSON));
+              var GM_info = __api.GM_info, GM_addStyle = __api.GM_addStyle,
+                  GM_setValue = __api.GM_setValue, GM_getValue = __api.GM_getValue,
+                  GM_deleteValue = __api.GM_deleteValue, GM_listValues = __api.GM_listValues,
+                  GM_log = __api.GM_log, GM_xmlhttpRequest = __api.GM_xmlhttpRequest,
+                  GM_notification = __api.GM_notification,
+                  GM_registerMenuCommand = __api.GM_registerMenuCommand,
+                  GM_unregisterMenuCommand = __api.GM_unregisterMenuCommand,
+                  GM_openInTab = __api.GM_openInTab, GM_setClipboard = __api.GM_setClipboard,
+                  GM_download = __api.GM_download, GM = __api.GM, unsafeWindow = window;
+              try {
+            \(s.code)
+              } catch(e){ console.log('[LeBang script error]', e); }
+            })();
             """
             ucc.addUserScript(WKUserScript(source: wrapped,
                                            injectionTime: s.runAtDocumentStart ? .atDocumentStart : .atDocumentEnd,
                                            forMainFrameOnly: false))
         }
+    }
+    static func jsonString(_ obj: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8) else { return "{}" }
+        return str.replacingOccurrences(of: "</", with: "<\\/")
     }
     func reinstallAllScripts() {
         webViews.values.forEach { installScripts(into: $0) }
@@ -326,14 +368,402 @@ final class BrowserStore: NSObject, ObservableObject {
     }
     func deleteScript(_ id: UUID) { scripts.removeAll { $0.id == id }; reinstallAllScripts() }
 
-    static let gmShim = """
-    window.unsafeWindow = window;
-    window.GM_addStyle = function(css){ var s=document.createElement('style'); s.textContent=css; (document.head||document.documentElement).appendChild(s); return s; };
-    window.GM_setValue = function(k,v){ try{ localStorage.setItem('__gm_'+k, JSON.stringify(v)); }catch(e){} };
-    window.GM_getValue = function(k,d){ try{ var v=localStorage.getItem('__gm_'+k); return v===null?d:JSON.parse(v); }catch(e){ return d; } };
-    window.GM_deleteValue = function(k){ try{ localStorage.removeItem('__gm_'+k); }catch(e){} };
-    window.GM_log = function(){ console.log.apply(console, arguments); };
-    """
+    // MARK: - 油猴脚本自动安装（.user.js 拦截）
+    /// GreasyFork「安装此脚本」等链接最终指向 .user.js 源码，
+    /// 普通浏览器只会把代码显示出来，这里拦截下来走安装确认。
+    static func isUserScriptURL(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        if path.hasSuffix(".user.js") { return true }
+        let host = (url.host ?? "").lowercased()
+        if ["update.greasyfork.org", "update.sleazyfork.org"].contains(host),
+           path.hasSuffix(".js") { return true }
+        if ["greasyfork.org", "sleazyfork.org", "www.greasyfork.org", "www.sleazyfork.org"].contains(host),
+           path.contains("/code/"), path.hasSuffix(".js") { return true }
+        if host == "openuserjs.org", path.hasPrefix("/install/") { return true }
+        return false
+    }
+
+    func fetchScriptInstall(url: URL, referer: String?) {
+        let key = url.absoluteString
+        guard !fetchingScriptURLs.contains(key) else { return }
+        fetchingScriptURLs.insert(key)
+        var req = URLRequest(url: url)
+        req.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        if let referer, referer.hasPrefix("http") {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.fetchingScriptURLs.remove(key)
+                if let error {
+                    self.scriptInstallError = "脚本下载失败：\(error.localizedDescription)"
+                    return
+                }
+                guard let data, !data.isEmpty,
+                      let code = String(data: data, encoding: .utf8)
+                        ?? String(data: data, encoding: .isoLatin1) else {
+                    self.scriptInstallError = "脚本下载失败：内容为空或编码无法识别"
+                    return
+                }
+                guard UserScript.isUserScriptCode(code) else {
+                    self.scriptInstallError = "这个链接不是油猴脚本（没有 ==UserScript== 头），已取消安装"
+                    return
+                }
+                let finalURL = response?.url?.absoluteString ?? key
+                let name = UserScript.parsedName(code) ?? ""
+                let ns = UserScript.metaValues(code, key: "namespace").first ?? ""
+                let existing = self.scripts.first {
+                    $0.sourceURLString == finalURL || $0.sourceURLString == key
+                        || (!name.isEmpty && $0.name == name && $0.namespace == ns)
+                }
+                self.pendingScriptInstall = PendingScriptInstall(
+                    code: code, sourceURLString: finalURL, existingScriptID: existing?.id)
+            }
+        }.resume()
+    }
+
+    func installPendingScript() {
+        guard let pending = pendingScriptInstall else { return }
+        var script = UserScript(code: pending.code)
+        if let existingID = pending.existingScriptID { script.id = existingID }
+        script.name = pending.name
+        script.enabled = true
+        script.sourceURLString = pending.sourceURLString
+        pendingScriptInstall = nil
+        upsertScript(script)
+        reload()   // 刷新当前页让新脚本立即生效
+    }
+    func dismissPendingScript() { pendingScriptInstall = nil }
+
+    // MARK: - GM API 原生桥接
+    private func loadGMValues() {
+        guard let data = UserDefaults.standard.data(forKey: "gmValues"),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: [String: Any]] else { return }
+        gmValues = dict
+    }
+    private func saveGMValues() {
+        if let data = try? JSONSerialization.data(withJSONObject: gmValues) {
+            UserDefaults.standard.set(data, forKey: "gmValues")
+        }
+    }
+    func handleGMMessage(_ body: [String: Any], type: String, webView: WKWebView?) {
+        switch type {
+        case "gm_set":
+            guard let sid = body["script"] as? String, let k = body["key"] as? String else { return }
+            var dict = gmValues[sid] ?? [:]
+            if let v = body["value"], !(v is NSNull) { dict[k] = v } else { dict.removeValue(forKey: k) }
+            gmValues[sid] = dict; saveGMValues()
+        case "gm_delete":
+            guard let sid = body["script"] as? String, let k = body["key"] as? String else { return }
+            gmValues[sid]?.removeValue(forKey: k); saveGMValues()
+        case "gm_xhr":
+            handleGMXHR(body, webView: webView)
+        case "gm_xhr_abort":
+            if let id = body["id"] as? String { gmXHRTasks[id]?.cancel(); gmXHRTasks[id] = nil }
+        case "gm_notification":
+            let title = body["title"] as? String ?? "乐邦浏览器"
+            let text = body["text"] as? String ?? ""
+            let center = UNUserNotificationCenter.current()
+            center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard granted else { return }
+                let content = UNMutableNotificationContent()
+                content.title = title; content.body = text; content.sound = .default
+                center.add(UNNotificationRequest(identifier: UUID().uuidString,
+                                                 content: content, trigger: nil))
+            }
+        case "gm_menu":
+            guard let id = body["id"] as? String, let title = body["title"] as? String else { return }
+            let cmd = ScriptMenuCommand(id: id, title: title,
+                                        scriptName: body["scriptName"] as? String ?? "")
+            scriptMenuCommands.removeAll { $0.id == id }
+            scriptMenuCommands.append(cmd)
+        case "gm_menu_remove":
+            if let id = body["id"] as? String { scriptMenuCommands.removeAll { $0.id == id } }
+        case "gm_download":
+            if let s = body["url"] as? String, let url = URL(string: s) {
+                downloadFile(url: url, filename: body["name"] as? String)
+            }
+        case "gm_open_tab":
+            if let s = body["url"] as? String { newTab(urlString: s) }
+        default:
+            break
+        }
+    }
+    func runScriptMenuCommand(_ cmd: ScriptMenuCommand) {
+        let idJSON = Self.jsonString([cmd.id])
+        activeWebView?.evaluateJavaScript("window.__lebangRunMenuCommand && window.__lebangRunMenuCommand(\(idJSON)[0])")
+    }
+    private func downloadFile(url: URL, filename: String?) {
+        var req = URLRequest(url: url)
+        req.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                let name = filename ?? response?.suggestedFilename ?? url.lastPathComponent
+                var item = DownloadItem(filename: name, sourceURL: url.absoluteString)
+                if let error {
+                    item.state = .failed; item.errorMessage = error.localizedDescription
+                } else if let data {
+                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let dest = dir.appendingPathComponent(name.isEmpty ? "download" : name)
+                    try? data.write(to: dest)
+                    item.state = .finished; item.progress = 1; item.filePath = dest.path
+                }
+                self.downloads.insert(item, at: 0)
+            }
+        }.resume()
+    }
+    /// GM_xmlhttpRequest：走原生 URLSession，天然跨域（不受页面 CORS 限制）
+    private func handleGMXHR(_ body: [String: Any], webView: WKWebView?) {
+        guard let id = body["id"] as? String,
+              let urlString = body["url"] as? String,
+              let url = URL(string: urlString) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = (body["method"] as? String ?? "GET").uppercased()
+        if let timeout = body["timeout"] as? Double, timeout > 0 {
+            req.timeoutInterval = timeout / 1000
+        }
+        req.setValue(Self.safariUserAgent, forHTTPHeaderField: "User-Agent")
+        if let headers = body["headers"] as? [String: Any] {
+            for (k, v) in headers { req.setValue("\(v)", forHTTPHeaderField: k) }
+        }
+        if let data = body["data"] as? String, !data.isEmpty {
+            req.httpBody = data.data(using: .utf8)
+        }
+        let responseType = body["responseType"] as? String ?? ""
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.gmXHRTasks[id] = nil
+                var payload: [String: Any] = [:]
+                if let error {
+                    let ns = error as NSError
+                    payload = ["error": ns.localizedDescription, "errorCode": ns.code,
+                               "status": 0, "statusText": "", "responseText": "",
+                               "responseHeaders": "", "finalUrl": urlString, "readyState": 4]
+                } else {
+                    let http = response as? HTTPURLResponse
+                    let headerText = (http?.allHeaderFields ?? [:])
+                        .map { "\($0.key): \($0.value)" }.joined(separator: "\r\n")
+                    payload = [
+                        "status": http?.statusCode ?? 200,
+                        "statusText": http.map { HTTPURLResponse.localizedString(forStatusCode: $0.statusCode) } ?? "OK",
+                        "responseText": data.flatMap { String(data: $0, encoding: .utf8) } ?? "",
+                        "responseHeaders": headerText,
+                        "finalUrl": response?.url?.absoluteString ?? urlString,
+                        "readyState": 4
+                    ]
+                    if ["arraybuffer", "blob"].contains(responseType), let data {
+                        payload["responseBase64"] = data.base64EncodedString()
+                    }
+                }
+                let js = "window.__lebangGMCallback && window.__lebangGMCallback(\(Self.jsonString([id]))[0], \(Self.jsonString(payload)))"
+                (webView ?? self.activeWebView)?.evaluateJavaScript(js)
+            }
+        }
+        gmXHRTasks[id] = task
+        task.resume()
+    }
+
+    static let gmShim = #"""
+(function(){
+  if (window.__lebangGM) return;
+  var seq = 0;
+  var callbacks = {};
+  var menuCallbacks = {};
+  function post(msg){ try{ window.webkit.messageHandlers.lebang.postMessage(msg); }catch(e){} }
+  function nextId(p){ return p + '_' + (++seq) + '_' + Date.now(); }
+  window.__lebangGMCallback = function(id, payload){
+    var cb = callbacks[id]; if (!cb) return; delete callbacks[id]; cb(payload);
+  };
+  window.__lebangRunMenuCommand = function(id){
+    var fn = menuCallbacks[id]; if (fn) { try{ fn(); }catch(e){ console.log(e); } }
+  };
+  function b64ToBuffer(b64){
+    var bin = atob(b64 || ''); var bytes = new Uint8Array(bin.length);
+    for (var i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+  function make(scriptId, info, initialValues){
+    info = info || {};
+    var values = initialValues || {};
+    var api = {};
+    api.GM_info = {
+      script: {
+        name: info.name || 'LeBangBrowser', version: info.version || '1.0',
+        description: info.description || '', author: info.author || '',
+        namespace: info.namespace || '', matches: info.matches || [],
+        includes: info.includes || info.matches || [],
+        excludes: info.excludes || [], grant: info.grant || [],
+        'run-at': info.runAt || 'document-end'
+      },
+      scriptHandler: 'LeBangBrowser', version: '1.0',
+      platform: { browserName: 'LeBangBrowser', os: 'ios' }
+    };
+    api.GM_addStyle = function(css){
+      var s = document.createElement('style'); s.textContent = css;
+      (document.head || document.documentElement).appendChild(s); return s;
+    };
+    api.GM_setValue = function(k, v){
+      if (v === undefined) { delete values[k]; }
+      else { try{ values[k] = JSON.parse(JSON.stringify(v)); }catch(e){ values[k] = v; } }
+      post({type:'gm_set', script:scriptId, key:String(k), value:(v===undefined?null:values[k])});
+    };
+    api.GM_getValue = function(k, d){
+      return Object.prototype.hasOwnProperty.call(values, k) ? values[k] : d;
+    };
+    api.GM_deleteValue = function(k){
+      delete values[k];
+      post({type:'gm_delete', script:scriptId, key:String(k)});
+    };
+    api.GM_listValues = function(){ return Object.keys(values); };
+    api.GM_log = function(){ console.log.apply(console, arguments); };
+    api.GM_openInTab = function(url, opts){
+      post({type:'gm_open_tab', url:String(url)});
+      return { close: function(){}, closed: false };
+    };
+    api.GM_setClipboard = function(text){
+      try{ navigator.clipboard.writeText(String(text)); }catch(e){
+        var ta = document.createElement('textarea'); ta.value = String(text);
+        document.body.appendChild(ta); ta.select();
+        try{ document.execCommand('copy'); }catch(e2){} ta.remove();
+      }
+    };
+    api.GM_notification = function(a, b, c, d){
+      var title = '乐邦浏览器', text = '', onclick = null;
+      if (a && typeof a === 'object') {
+        title = a.title || title; text = a.text || '';
+        onclick = a.onclick || a.ondone || null;
+      } else {
+        text = a || ''; if (typeof b === 'string') title = b;
+        onclick = (typeof b === 'function') ? b : (typeof d === 'function' ? d : null);
+      }
+      post({type:'gm_notification', title:String(title), text:String(text)});
+    };
+    api.GM_registerMenuCommand = function(name, fn){
+      var id = nextId('menu');
+      menuCallbacks[id] = fn;
+      post({type:'gm_menu', id:id, title:String(name), scriptName:api.GM_info.script.name});
+      return id;
+    };
+    api.GM_unregisterMenuCommand = function(id){
+      delete menuCallbacks[id];
+      post({type:'gm_menu_remove', id:String(id)});
+    };
+    api.GM_download = function(a, b){
+      var url = (a && typeof a === 'object') ? a.url : a;
+      var name = (a && typeof a === 'object') ? a.name : b;
+      post({type:'gm_download', url:String(url), name:name ? String(name) : null});
+    };
+    api.GM_xmlhttpRequest = function(details){
+      details = details || {};
+      var id = nextId('xhr');
+      var data = null;
+      if (details.data != null) {
+        if (typeof details.data === 'string') data = details.data;
+        else if (typeof URLSearchParams !== 'undefined' && details.data instanceof URLSearchParams) data = details.data.toString();
+        else if (typeof FormData !== 'undefined' && details.data instanceof FormData) {
+          var parts = [];
+          details.data.forEach(function(v, k){
+            if (typeof v === 'string') parts.push(encodeURIComponent(k)+'='+encodeURIComponent(v));
+          });
+          data = parts.join('&');
+        } else { try{ data = String(details.data); }catch(e){} }
+      }
+      callbacks[id] = function(p){
+        p = p || {};
+        var resp = {
+          readyState: 4, status: p.status || 0, statusText: p.statusText || '',
+          responseText: p.responseText || '', responseHeaders: p.responseHeaders || '',
+          finalUrl: p.finalUrl || details.url, context: details.context
+        };
+        resp.response = resp.responseText;
+        if (details.responseType === 'json') {
+          try{ resp.response = JSON.parse(resp.responseText); }catch(e){ resp.response = null; }
+        } else if (details.responseType === 'arraybuffer') {
+          resp.response = b64ToBuffer(p.responseBase64);
+        } else if (details.responseType === 'blob') {
+          resp.response = new Blob([b64ToBuffer(p.responseBase64)]);
+        } else if (details.responseType === 'document') {
+          try{ resp.response = new DOMParser().parseFromString(resp.responseText, 'text/html'); }catch(e){}
+        }
+        try{ if (details.onreadystatechange) details.onreadystatechange(resp); }catch(e){}
+        if (p.error) {
+          var isTimeout = (p.errorCode === -1001);
+          try{
+            if (isTimeout && details.ontimeout) details.ontimeout(resp);
+            else if (details.onerror) details.onerror(resp);
+          }catch(e){}
+        } else {
+          try{ if (details.onload) details.onload(resp); }catch(e){}
+          try{ if (details.onloadend) details.onloadend(resp); }catch(e){}
+        }
+      };
+      post({type:'gm_xhr', id:id, method:details.method || 'GET',
+            url:String(details.url || ''), headers:details.headers || {},
+            data:data, timeout:details.timeout || 0,
+            responseType:details.responseType || ''});
+      return { abort: function(){
+        delete callbacks[id];
+        post({type:'gm_xhr_abort', id:id});
+        try{ if (details.onabort) details.onabort({readyState:4, status:0}); }catch(e){}
+      }};
+    };
+    api.GM = {
+      info: api.GM_info,
+      addStyle: api.GM_addStyle,
+      setValue: function(k,v){ api.GM_setValue(k,v); return Promise.resolve(); },
+      getValue: function(k,d){ return Promise.resolve(api.GM_getValue(k,d)); },
+      deleteValue: function(k){ api.GM_deleteValue(k); return Promise.resolve(); },
+      listValues: function(){ return Promise.resolve(api.GM_listValues()); },
+      log: api.GM_log,
+      xmlHttpRequest: api.GM_xmlhttpRequest,
+      notification: api.GM_notification,
+      registerMenuCommand: api.GM_registerMenuCommand,
+      unregisterMenuCommand: api.GM_unregisterMenuCommand,
+      openInTab: api.GM_openInTab,
+      setClipboard: api.GM_setClipboard,
+      download: api.GM_download
+    };
+    return api;
+  }
+  window.__lebangGM = { make: make };
+  // 全局默认 GM（页面脚本/GreasyFork 探测用）
+  var def = make('__global', {name:'LeBangBrowser', version:'1.0'}, {});
+  window.GM_info = def.GM_info;
+  window.GM_addStyle = def.GM_addStyle;
+  window.GM_setValue = def.GM_setValue;
+  window.GM_getValue = def.GM_getValue;
+  window.GM_deleteValue = def.GM_deleteValue;
+  window.GM_listValues = def.GM_listValues;
+  window.GM_log = def.GM_log;
+  window.GM_xmlhttpRequest = def.GM_xmlhttpRequest;
+  window.GM_notification = def.GM_notification;
+  window.GM_registerMenuCommand = def.GM_registerMenuCommand;
+  window.GM_unregisterMenuCommand = def.GM_unregisterMenuCommand;
+  window.GM_openInTab = def.GM_openInTab;
+  window.GM_setClipboard = def.GM_setClipboard;
+  window.GM_download = def.GM_download;
+  window.GM = def.GM;
+  window.unsafeWindow = window;
+  // 让 GreasyFork 等站点识别已装脚本管理器，不再弹「如何安装」引导
+  try{
+    var ext = {};
+    try{ ext = window.external || {}; }catch(e){}
+    ext.Tampermonkey = { version: '5.0', isInstalled: true };
+    ext.Violentmonkey = { version: '2.0', isInstalled: true };
+    try{ window.external = ext; }catch(e){
+      try{ Object.defineProperty(window, 'external', {value: ext, configurable: true}); }catch(e2){}
+    }
+  }catch(e){}
+  try{ window.tampermonkey = { version: '5.0' }; }catch(e){}
+  try{ document.documentElement.setAttribute('data-userscript-manager', 'LeBangBrowser'); }catch(e){}
+})();
+    """#
 
     /// MSE/blob 直播（如 JRKAN）的 video.src 是 blob:，拿不到直链；
     /// 必须在 documentStart 拦截 fetch/XHR，记录页面请求的 .m3u8/.mp4 直链上报。
@@ -523,11 +953,13 @@ final class BrowserStore: NSObject, ObservableObject {
         }
         activeWebView?.reload()
     }
-    func setDarkWeb(_ on: Bool) {
-        darkWebEnabled = on
-        UserDefaults.standard.set(on, forKey: "darkWeb")
+    func setForceLight(_ on: Bool) {
+        forceLightEnabled = on
+        UserDefaults.standard.set(on, forKey: "forceLight")
+        webViews.values.forEach { $0.overrideUserInterfaceStyle = on ? .light : .unspecified }
         reinstallAllScripts()
-        activeWebView?.evaluateJavaScript("window.__lebangDark && window.__lebangDark(\(on))")
+        activeWebView?.evaluateJavaScript("window.__lebangForceLight && window.__lebangForceLight(\(on))")
+        activeWebView?.reload()   // 让 @media (prefers-color-scheme) 重新判定
     }
     func setWebRate(_ rate: Double) {
         webRate = rate
@@ -539,35 +971,61 @@ final class BrowserStore: NSObject, ObservableObject {
         webViews.values.forEach { $0.customUserAgent = on ? Self.desktopUserAgent : Self.safariUserAgent }
         activeWebView?.reload()
     }
-    static func darkAndRateJS(enabled: Bool, rate: Double) -> String {
+    /// 强制浅色（替代旧深色反色适配）：color-scheme: light only +
+    /// meta color-scheme + matchMedia 劫持；配合 WKWebView.overrideUserInterfaceStyle=.light，
+    /// 页面 @media (prefers-color-scheme: dark) 不再命中。
+    static func lightAndRateJS(enabled: Bool, rate: Double) -> String {
         """
         (function(){
           window.__lebangRate = \(rate);
           document.addEventListener('play', function(e){
             if (e.target && e.target.tagName === 'VIDEO') e.target.playbackRate = window.__lebangRate;
           }, true);
-          document.querySelectorAll('video').forEach(function(v){ v.playbackRate = window.__lebangRate; });
-          var styleId = '__lebang_dark';
-          window.__lebangDark = function(on){
+          var styleId = '__lebang_force_light';
+          var origMatchMedia = window.__lebangOrigMatchMedia || window.matchMedia.bind(window);
+          window.__lebangOrigMatchMedia = origMatchMedia;
+          window.__lebangForceLight = function(on){
             var old = document.getElementById(styleId);
-            if (!on || !window.matchMedia('(prefers-color-scheme: dark)').matches) {
-              if (old) old.remove(); return;
+            if (!on) {
+              if (old) old.remove();
+              window.matchMedia = origMatchMedia;
+              return;
+            }
+            // matchMedia：dark 永远不命中、light 永远命中
+            window.matchMedia = function(query){
+              var q = String(query).toLowerCase();
+              if (q.indexOf('prefers-color-scheme') !== -1) {
+                var isDarkQuery = q.indexOf('dark') !== -1;
+                return {
+                  matches: !isDarkQuery, media: query, onchange: null,
+                  addListener: function(){}, removeListener: function(){},
+                  addEventListener: function(){}, removeEventListener: function(){},
+                  dispatchEvent: function(){ return false; }
+                };
+              }
+              return origMatchMedia(query);
+            };
+            if (!old) {
+              var s = document.createElement('style'); s.id = styleId;
+              s.textContent = ':root{color-scheme:light only !important}'
+                + 'html{color-scheme:light only !important}';
+              (document.head || document.documentElement).appendChild(s);
             }
             try {
-              var bg = getComputedStyle(document.body).backgroundColor;
-              var m = bg.match(/\\d+/g);
-              if (m && m.length >= 3) {
-                var lum = (0.299*m[0] + 0.587*m[1] + 0.114*m[2]);
-                if (lum < 128) { if (old) old.remove(); return; }
+              var meta = document.querySelector('meta[name="color-scheme"]');
+              if (!meta) {
+                meta = document.createElement('meta');
+                meta.setAttribute('name', 'color-scheme');
+                (document.head || document.documentElement).appendChild(meta);
               }
+              meta.setAttribute('content', 'light');
             } catch(e){}
-            if (old) return;
-            var s = document.createElement('style'); s.id = styleId;
-            s.textContent = 'html{filter:invert(1) hue-rotate(180deg);background:#111}'
-              + 'img,video,canvas,iframe,picture{filter:invert(1) hue-rotate(180deg)}';
-            (document.head || document.documentElement).appendChild(s);
           };
-          window.__lebangDark(\(enabled));
+          window.__lebangForceLight(\(enabled));
+          document.addEventListener('DOMContentLoaded', function(){
+            window.__lebangForceLight(\(enabled));
+            document.querySelectorAll('video').forEach(function(v){ v.playbackRate = window.__lebangRate; });
+          });
         })();
         """
     }
@@ -603,6 +1061,15 @@ extension BrowserStore: WKNavigationDelegate {
                              decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
         let scheme = (url.scheme ?? "").lowercased()
+        // .user.js 链接（GreasyFork 安装按钮等）：拦截，不显示源码，走安装确认
+        if scheme.hasPrefix("http"), Self.isUserScriptURL(url),
+           navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == true {
+            decisionHandler(.cancel)
+            Task { @MainActor in
+                self.fetchScriptInstall(url: url, referer: webView.url?.absoluteString)
+            }
+            return
+        }
         if ["http", "https", "about", "blob", "data", "file"].contains(scheme) {
             // target=_blank：WKWebView 默认不处理，点击没反应，改为当前标签打开
             if navigationAction.targetFrame == nil, scheme.hasPrefix("http") {
@@ -625,6 +1092,12 @@ extension BrowserStore: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                              decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         // 下载类响应（附件/无法显示的 MIME）：转 WKDownload，避免白屏
+        if navigationResponse.isForMainFrame,
+           let url = navigationResponse.response.url, Self.isUserScriptURL(url) {
+            decisionHandler(.cancel)
+            Task { @MainActor in self.fetchScriptInstall(url: url, referer: webView.url?.absoluteString) }
+            return
+        }
         let isAttachment = (navigationResponse.response as? HTTPURLResponse)?
             .value(forHTTPHeaderField: "Content-Disposition")?.contains("attachment") ?? false
         if navigationResponse.canShowMIMEType && !isAttachment {
@@ -655,6 +1128,7 @@ extension BrowserStore: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in
             if webView === self.activeWebView {
+                self.scriptMenuCommands = []
                 self.expandBar()
                 self.loadError = nil; self.failedURLString = nil
                 self.sniffedVideos = []; self.blobDetected = false; self.sniffStatus = "还没嗅探"
@@ -801,7 +1275,13 @@ extension BrowserStore: WKUIDelegate {
                              for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(), scheme.hasPrefix("http") {
-            Task { @MainActor in webView.load(URLRequest(url: url)) }
+            Task { @MainActor in
+                if Self.isUserScriptURL(url) {
+                    self.fetchScriptInstall(url: url, referer: webView.url?.absoluteString)
+                } else {
+                    webView.load(URLRequest(url: url))
+                }
+            }
         }
         return nil
     }
@@ -856,8 +1336,11 @@ extension BrowserStore: WKUIDelegate {
 extension BrowserStore: WKScriptMessageHandler {
     nonisolated func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        let webView = message.webView
         Task { @MainActor in
-            if type == "video", let src = body["src"] as? String {
+            if type.hasPrefix("gm_") {
+                self.handleGMMessage(body, type: type, webView: webView)
+            } else if type == "video", let src = body["src"] as? String {
                 self.addSniffed(SniffedVideo(
                     urlString: src,
                     kind: body["kind"] as? String ?? "video",

@@ -70,6 +70,16 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(store) }
         .sheet(isPresented: $showScripts) { ScriptManagerView().environmentObject(store) }
+        .sheet(item: Binding(get: { store.pendingScriptInstall },
+                             set: { if $0 == nil { store.dismissPendingScript() } })) { pending in
+            ScriptInstallView(pending: pending).environmentObject(store)
+        }
+        .alert("油猴脚本", isPresented: Binding(get: { store.scriptInstallError != nil },
+                                              set: { if !$0 { store.scriptInstallError = nil } })) {
+            Button("好", role: .cancel) { store.scriptInstallError = nil }
+        } message: {
+            Text(store.scriptInstallError ?? "")
+        }
         .sheet(isPresented: $showShare) {
             if let u = URL(string: store.activeTab?.urlString ?? ""), !isStartPage {
                 ShareSheet(items: [u])
@@ -318,6 +328,17 @@ struct ContentView: View {
                     Button { showScripts = true } label: {
                         Label("油猴脚本", systemImage: "puzzlepiece.extension")
                     }
+                    if !store.scriptMenuCommands.isEmpty {
+                        Menu {
+                            ForEach(store.scriptMenuCommands) { cmd in
+                                Button { store.runScriptMenuCommand(cmd) } label: {
+                                    Text(cmd.title)
+                                }
+                            }
+                        } label: {
+                            Label("脚本菜单", systemImage: "list.bullet")
+                        }
+                    }
                     Menu {
                         ForEach([0.5, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
                             Button { store.setWebRate(r) } label: {
@@ -333,9 +354,9 @@ struct ContentView: View {
                         Label(store.adBlockEnabled ? "广告拦截：开" : "广告拦截：关",
                               systemImage: store.adBlockEnabled ? "shield.fill" : "shield.slash")
                     }
-                    Button { store.setDarkWeb(!store.darkWebEnabled) } label: {
-                        Label(store.darkWebEnabled ? "网页深色适配：开" : "网页深色适配：关",
-                              systemImage: "moon")
+                    Button { store.setForceLight(!store.forceLightEnabled) } label: {
+                        Label(store.forceLightEnabled ? "强制浅色模式：开" : "强制浅色模式：关",
+                              systemImage: store.forceLightEnabled ? "sun.max.fill" : "sun.max")
                     }
                     Button { store.setDesktopMode(!store.desktopMode) } label: {
                         Label(store.desktopMode ? "请求移动网站" : "请求桌面网站",

@@ -8,7 +8,6 @@ struct FloatingPlayerView: View {
     // 拖动/拉伸/捏合的瞬时状态只存本地 @State，不写 @Published 模型
     @State private var dragOffset: CGSize = .zero
     @State private var resizeDelta: CGSize = .zero
-    @State private var pinchScale: CGFloat = 1
     @State private var showFullscreen = false
 
     private var baseWidth: CGFloat { window.isMinimized ? 220 : window.size.width }
@@ -29,8 +28,8 @@ struct FloatingPlayerView: View {
                              showFullscreen: $showFullscreen)
                 .equatable()
             if !window.isMinimized {
-                FloatingVideoArea(window: window, resizeDelta: $resizeDelta,
-                                  pinchScale: $pinchScale, showFullscreen: $showFullscreen)
+                FloatingVideoArea(window: window, dragOffset: $dragOffset,
+                                  resizeDelta: $resizeDelta, showFullscreen: $showFullscreen)
                     .equatable()
             }
         }
@@ -46,12 +45,10 @@ struct FloatingPlayerView: View {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
         )
-        // 自由拉宽高：以左上角为锚点变换，右下角跟手；捏合以中心变换
+        // 自由拉宽高：以左上角为锚点变换，右下角跟手（窗内捏合改为缩放画面，不改窗尺寸）
         .scaleEffect(x: resizeScaleX, y: resizeScaleY, anchor: .topLeading)
-        .scaleEffect(pinchScale)
         .animation(nil, value: dragOffset)
         .animation(nil, value: resizeDelta)
-        .animation(nil, value: pinchScale)
         // position 只放已提交的位置；拖动中只改 offset（纯 transform，不触发布局）
         .position(window.position)
         .offset(dragOffset)
@@ -112,10 +109,33 @@ private struct FloatingTitleBar: View, Equatable {
 private struct FloatingVideoArea: View, Equatable {
     @EnvironmentObject var store: BrowserStore
     @ObservedObject var window: FloatingWindow
+    @Binding var dragOffset: CGSize
     @Binding var resizeDelta: CGSize
-    @Binding var pinchScale: CGFloat
     @Binding var showFullscreen: Bool
     @State private var playerLayer: AVPlayerLayer?
+    // 窗内画面缩放（每窗独立，关窗随视图销毁清除；全屏为独立状态互不影响）
+    @State private var zoomScale: CGFloat = 1
+    @State private var lastZoom: CGFloat = 1
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPan: CGSize = .zero
+    @State private var isPinching = false
+    // 单指拖动模式：0 未定 1 移窗（1x） 2 平移画面（放大后） 3 被捏合打断作废
+    @State private var dragMode = 0
+
+    /// 平移钳制：放大后画面边缘不露黑边（按窗口框计算）
+    private func clampedPan(_ pan: CGSize, scale: CGFloat) -> CGSize {
+        let maxX = max(0, (window.size.width * scale - window.size.width) / 2)
+        let maxY = max(0, (window.size.height * scale - window.size.height) / 2)
+        return CGSize(width: min(maxX, max(-maxX, pan.width)),
+                      height: min(maxY, max(-maxY, pan.height)))
+    }
+
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            zoomScale = 1; panOffset = .zero
+        }
+        lastZoom = 1; lastPan = .zero
+    }
 
     static func == (lhs: FloatingVideoArea, rhs: FloatingVideoArea) -> Bool {
         lhs.window.id == rhs.window.id
@@ -123,26 +143,85 @@ private struct FloatingVideoArea: View, Equatable {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
+            // 窗内缩放：只变换画面（scaleEffect/offset），窗口尺寸位置不变、比例不变形
             PlayerLayerView(player: window.player, gravity: window.aspectMode.gravity) { layer in
                 DispatchQueue.main.async {
                     if playerLayer !== layer { playerLayer = layer }
                 }
             }
             .frame(width: window.size.width, height: window.size.height)
+            .scaleEffect(zoomScale)
+            .offset(panOffset)
+            .animation(nil, value: zoomScale)
+            .animation(nil, value: panOffset)
+            .frame(width: window.size.width, height: window.size.height)
             .background(Color.black)
             .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { resetZoom() }
             .onTapGesture { store.bringToFront(window.id) }
-            // 双指捏合缩放小窗：变换中只改 pinchScale，松手写回 size
+            // 双指捏合：以双指中心为锚点缩放画面 0.85x–5x，松手小于 1x 回弹到 1x
             .simultaneousGesture(
-                MagnificationGesture()
-                    .onChanged { pinchScale = min(2.5, max(0.4, $0)) }
-                    .onEnded { scale in
-                        let s = min(2.5, max(0.4, scale))
-                        withTransaction(Transaction(animation: nil)) {
-                            window.size.width = max(140, window.size.width * s)
-                            window.size.height = max(80, window.size.height * s)
-                            pinchScale = 1
+                MagnifyGesture()
+                    .onChanged { v in
+                        isPinching = true
+                        if dragMode == 1 { dragOffset = .zero }
+                        if dragMode != 0 { dragMode = 3 }
+                        let newScale = min(5, max(0.85, lastZoom * v.magnification))
+                        // 锚点相对画面中心；保持锚点下的内容点不动
+                        let ax = (v.startAnchor.x - 0.5) * window.size.width
+                        let ay = (v.startAnchor.y - 0.5) * window.size.height
+                        let px = (ax - lastPan.width) / lastZoom
+                        let py = (ay - lastPan.height) / lastZoom
+                        zoomScale = newScale
+                        panOffset = clampedPan(
+                            CGSize(width: ax - px * newScale, height: ay - py * newScale),
+                            scale: newScale)
+                    }
+                    .onEnded { _ in
+                        isPinching = false
+                        if zoomScale < 1 {
+                            resetZoom()
+                        } else {
+                            lastZoom = zoomScale
+                            panOffset = clampedPan(panOffset, scale: zoomScale)
+                            lastPan = panOffset
                         }
+                    }
+            )
+            // 单指拖动：放大后平移画面；1x 时移动小窗
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                    .onChanged { v in
+                        if isPinching {
+                            if dragMode == 1 { dragOffset = .zero }
+                            dragMode = 3
+                            return
+                        }
+                        if dragMode == 0 {
+                            dragMode = zoomScale > 1.01 ? 2 : 1
+                            store.bringToFront(window.id)
+                        }
+                        if dragMode == 1 {
+                            dragOffset = v.translation
+                        } else if dragMode == 2 {
+                            panOffset = clampedPan(
+                                CGSize(width: lastPan.width + v.translation.width,
+                                       height: lastPan.height + v.translation.height),
+                                scale: zoomScale)
+                        }
+                    }
+                    .onEnded { v in
+                        if dragMode == 1 {
+                            withTransaction(Transaction(animation: nil)) {
+                                window.position.x += v.translation.width
+                                window.position.y += v.translation.height
+                                dragOffset = .zero
+                            }
+                        } else if dragMode == 2 {
+                            lastPan = panOffset
+                        }
+                        dragMode = 0
                     }
             )
 
@@ -198,6 +277,9 @@ private struct FloatingVideoArea: View, Equatable {
                                     window.size.height = max(80, window.size.height + v.translation.height)
                                     resizeDelta = .zero
                                 }
+                                // 窗口尺寸变了，放大状态下重新钳制平移
+                                panOffset = clampedPan(panOffset, scale: zoomScale)
+                                lastPan = panOffset
                             }
                     )
             }

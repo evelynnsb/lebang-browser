@@ -23,6 +23,18 @@ final class BrowserStore: NSObject, ObservableObject {
     static let startPageURL = "about:home"
     private var lastScrollY: CGFloat = 0
     @Published var failedURLString: String?
+    @Published var downloads: [DownloadItem] = []
+    @Published var adBlockEnabled = UserDefaults.standard.object(forKey: "adBlock") as? Bool ?? true
+    @Published var darkWebEnabled = UserDefaults.standard.object(forKey: "darkWeb") as? Bool ?? true
+    @Published var webRate: Double = 1.0
+    @Published var desktopMode = false
+    @Published var tabSnapshots: [UUID: UIImage] = [:]
+    private var tabUseOrder: [UUID] = []
+    private var adRuleList: WKContentRuleList?
+    private var downloadIDs: [ObjectIdentifier: UUID] = [:]
+    private var downloadObs: [UUID: NSKeyValueObservation] = [:]
+    private var crashReloads: [String: Date] = [:]
+    private var whiteReloaded: Set<String> = []
 
     private var webViews: [UUID: WKWebView] = [:]
     private var httpRetried: Set<String> = []
@@ -36,12 +48,18 @@ final class BrowserStore: NSObject, ObservableObject {
         return "Mozilla/5.0 (iPhone; CPU iPhone OS \(osVer) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).0 Mobile/15E148 Safari/604.1"
     }
     private var observations: [UUID: [NSKeyValueObservation]] = [:]
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
     override init() {
         super.init()
         load()
         if tabs.isEmpty { tabs = [BrowserTab()] }
         activeTabID = tabs.first?.id
+        compileAdRules()
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.evictInactiveWebViews(keep: 1) }
+        }
     }
 
     var activeTab: BrowserTab? { tabs.first { $0.id == activeTabID } }
@@ -58,10 +76,42 @@ final class BrowserStore: NSObject, ObservableObject {
         if activeTabID == id { activeTabID = tabs.last?.id }
         save()
     }
-    func selectTab(_ id: UUID) { activeTabID = id; barCompact = false; refreshNavState() }
+    func selectTab(_ id: UUID) {
+        captureSnapshot()
+        activeTabID = id; barCompact = false; refreshNavState()
+        touchTab(id)
+    }
+    /// 地址栏左右滑动切换标签（仿 Safari）
+    func switchTab(offset: Int) {
+        guard let cur = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        let next = cur + offset
+        guard tabs.indices.contains(next) else { return }
+        selectTab(tabs[next].id)
+    }
+    private func touchTab(_ id: UUID) {
+        tabUseOrder.removeAll { $0 == id }; tabUseOrder.append(id)
+    }
+    /// 懒加载/内存：只保留最近用的几个 WKWebView，其余释放（标签 URL 还在，点回去自动重载）
+    private func evictInactiveWebViews(keep: Int = 5) {
+        var keepIDs = Set(tabUseOrder.suffix(keep))
+        if let a = activeTabID { keepIDs.insert(a) }
+        for id in Array(webViews.keys) where !keepIDs.contains(id) {
+            webViews[id]?.stopLoading(); webViews[id] = nil; observations[id] = nil
+        }
+    }
+    func captureSnapshot() {
+        guard let id = activeTabID, let w = webViews[id],
+              tabs.first(where: { $0.id == id })?.urlString != Self.startPageURL else { return }
+        let cfg = WKSnapshotConfiguration()
+        cfg.snapshotWidth = 360
+        w.takeSnapshot(with: cfg) { [weak self] img, _ in
+            Task { @MainActor in if let img { self?.tabSnapshots[id] = img } }
+        }
+    }
 
     // MARK: - WebView
     func webView(for tab: BrowserTab) -> WKWebView {
+        touchTab(tab.id)
         if let w = webViews[tab.id] { return w }
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
@@ -82,7 +132,8 @@ final class BrowserStore: NSObject, ObservableObject {
         let w = WKWebView(frame: .zero, configuration: config)
         w.navigationDelegate = self
         w.uiDelegate = self
-        w.customUserAgent = Self.safariUserAgent
+        w.customUserAgent = desktopMode ? Self.desktopUserAgent : Self.safariUserAgent
+        if adBlockEnabled, let list = adRuleList { ucc.add(list) }
         w.allowsBackForwardNavigationGestures = true
         w.allowsLinkPreview = true
         webViews[tab.id] = w
@@ -91,7 +142,14 @@ final class BrowserStore: NSObject, ObservableObject {
             w.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in Task { @MainActor in self?.refreshNavState() } },
             w.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in Task { @MainActor in self?.refreshNavState() } },
             w.observe(\.isLoading, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.isLoading = v.isLoading } },
-            w.observe(\.estimatedProgress, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.progress = v.estimatedProgress } },
+            w.observe(\.estimatedProgress, options: [.new]) { [weak self] v, _ in
+                Task { @MainActor in
+                    guard let self, v === self.activeWebView else { return }
+                    if abs(self.progress - v.estimatedProgress) > 0.02 || v.estimatedProgress >= 1 {
+                        self.progress = v.estimatedProgress
+                    }
+                }
+            },
             w.observe(\.title, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.syncTab(from: v) } },
             w.observe(\.url, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.syncTab(from: v) } }
         ]
@@ -103,27 +161,29 @@ final class BrowserStore: NSObject, ObservableObject {
                 Task { @MainActor in
                     guard let self, let w, w === self.activeWebView else { return }
                     // 向下滚缩小地址栏（仿 Safari），回顶部/上滚恢复
-                    if y > 120 && y > self.lastScrollY + 8 { self.barCompact = true }
-                    else if y < 40 || y < self.lastScrollY - 24 { self.barCompact = false }
+                    if y > 120 && y > self.lastScrollY + 8 { if !self.barCompact { self.barCompact = true } }
+                    else if y < 40 || y < self.lastScrollY - 24 { if self.barCompact { self.barCompact = false } }
                     self.lastScrollY = y
                 }
             })
         if tab.urlString != Self.startPageURL, let url = URL(string: tab.urlString) {
             w.load(URLRequest(url: url))
         }
+        evictInactiveWebViews()
         return w
     }
 
     private func syncTab(from w: WKWebView) {
         guard let id = webViews.first(where: { $0.value === w })?.key,
               let i = tabs.firstIndex(where: { $0.id == id }) else { return }
-        if let u = w.url?.absoluteString { tabs[i].urlString = u }
-        if let t = w.title, !t.isEmpty { tabs[i].title = t }
+        if let u = w.url?.absoluteString, tabs[i].urlString != u { tabs[i].urlString = u }
+        if let t = w.title, !t.isEmpty, tabs[i].title != t { tabs[i].title = t }
         refreshNavState()
     }
     func refreshNavState() {
         guard let id = activeTabID, let w = webViews[id] else { canGoBack = false; canGoForward = false; return }
-        canGoBack = w.canGoBack; canGoForward = w.canGoForward
+        if canGoBack != w.canGoBack { canGoBack = w.canGoBack }
+        if canGoForward != w.canGoForward { canGoForward = w.canGoForward }
     }
     var activeWebView: WKWebView? { activeTabID.flatMap { webViews[$0] } }
 
@@ -175,6 +235,8 @@ final class BrowserStore: NSObject, ObservableObject {
         ucc.removeAllUserScripts()
         ucc.addUserScript(WKUserScript(source: Self.gmShim + Self.snifferJS,
                                        injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: Self.darkAndRateJS(enabled: darkWebEnabled, rate: webRate),
+                                       injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         for s in scripts where s.enabled {
             let patterns = s.matches.isEmpty ? ["*://*/*"] : s.matches
             let regexes = patterns.map { globToRegex($0) }
@@ -359,6 +421,96 @@ final class BrowserStore: NSObject, ObservableObject {
         let w = floatingWindows.remove(at: i); floatingWindows.append(w)
     }
 
+    // MARK: - 广告拦截 / 深色 / 倍速 / 桌面模式
+    private func compileAdRules() {
+        let domains = ["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adnxs.com",
+                       "criteo.com", "taboola.com", "outbrain.com", "popads.net", "popcash.net",
+                       "adsterra.com", "exoclick.com", "juicyads.com", "propellerads.com",
+                       "amazon-adsystem.com", "scorecardresearch.com", "quantserve.com",
+                       "moatads.com", "adsrvr.org", "smartadserver.com", "rubiconproject.com",
+                       "pubmatic.com", "openx.net", "casalemedia.com"]
+        let escaped = domains.map { $0.replacingOccurrences(of: ".", with: "\\.") }.joined(separator: "|")
+        let pattern = "^https?://([^/]*\\.)?(" + escaped + ")/"
+        let rules: [[String: Any]] = [
+            ["trigger": ["url-filter": pattern,
+                         "resource-type": ["script", "image", "style-sheet", "raw", "media", "font", "popup"],
+                         "load-type": ["third-party"]],
+             "action": ["type": "block"]],
+            ["trigger": ["url-filter": ".*", "resource-type": ["popup"]],
+             "action": ["type": "block"]]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let json = String(data: data, encoding: .utf8) else { return }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "lebang-adblock-v1", encodedContentRuleList: json) { [weak self] list, _ in
+            Task { @MainActor in
+                guard let self, let list else { return }
+                self.adRuleList = list
+                if self.adBlockEnabled {
+                    self.webViews.values.forEach { $0.configuration.userContentController.add(list) }
+                }
+            }
+        }
+    }
+    func setAdBlock(_ on: Bool) {
+        adBlockEnabled = on
+        UserDefaults.standard.set(on, forKey: "adBlock")
+        guard let list = adRuleList else { return }
+        webViews.values.forEach { w in
+            if on { w.configuration.userContentController.add(list) }
+            else { w.configuration.userContentController.remove(list) }
+        }
+        activeWebView?.reload()
+    }
+    func setDarkWeb(_ on: Bool) {
+        darkWebEnabled = on
+        UserDefaults.standard.set(on, forKey: "darkWeb")
+        reinstallAllScripts()
+        activeWebView?.evaluateJavaScript("window.__lebangDark && window.__lebangDark(\(on))")
+    }
+    func setWebRate(_ rate: Double) {
+        webRate = rate
+        activeWebView?.evaluateJavaScript(
+            "window.__lebangRate=\(rate);document.querySelectorAll('video').forEach(function(v){v.playbackRate=\(rate)});")
+    }
+    func setDesktopMode(_ on: Bool) {
+        desktopMode = on
+        webViews.values.forEach { $0.customUserAgent = on ? Self.desktopUserAgent : Self.safariUserAgent }
+        activeWebView?.reload()
+    }
+    static func darkAndRateJS(enabled: Bool, rate: Double) -> String {
+        """
+        (function(){
+          window.__lebangRate = \(rate);
+          document.addEventListener('play', function(e){
+            if (e.target && e.target.tagName === 'VIDEO') e.target.playbackRate = window.__lebangRate;
+          }, true);
+          document.querySelectorAll('video').forEach(function(v){ v.playbackRate = window.__lebangRate; });
+          var styleId = '__lebang_dark';
+          window.__lebangDark = function(on){
+            var old = document.getElementById(styleId);
+            if (!on || !window.matchMedia('(prefers-color-scheme: dark)').matches) {
+              if (old) old.remove(); return;
+            }
+            try {
+              var bg = getComputedStyle(document.body).backgroundColor;
+              var m = bg.match(/\\d+/g);
+              if (m && m.length >= 3) {
+                var lum = (0.299*m[0] + 0.587*m[1] + 0.114*m[2]);
+                if (lum < 128) { if (old) old.remove(); return; }
+              }
+            } catch(e){}
+            if (old) return;
+            var s = document.createElement('style'); s.id = styleId;
+            s.textContent = 'html{filter:invert(1) hue-rotate(180deg);background:#111}'
+              + 'img,video,canvas,iframe,picture{filter:invert(1) hue-rotate(180deg)}';
+            (document.head || document.documentElement).appendChild(s);
+          };
+          window.__lebangDark(\(enabled));
+        })();
+        """
+    }
+
     // MARK: - Bookmarks / History
     func toggleBookmark() {
         guard let t = activeTab else { return }
@@ -455,6 +607,8 @@ extension BrowserStore: WKNavigationDelegate {
                 self.history.removeAll { $0.urlString == u }
                 self.history.insert(HistoryItem(title: webView.title ?? u, urlString: u), at: 0)
                 self.save()
+                self.captureSnapshot()
+                self.checkWhiteScreen(webView)
             }
         }
     }
@@ -464,6 +618,42 @@ extension BrowserStore: WKNavigationDelegate {
     }
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         handleLoadFailure(webView, error: error)
+    }
+
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // 网页进程崩溃（白屏常见原因）：自动重载，60 秒内只救一次防死循环
+        Task { @MainActor in
+            let key = webView.url?.absoluteString ?? "?"
+            if let last = self.crashReloads[key], Date().timeIntervalSince(last) < 60 {
+                if webView === self.activeWebView {
+                    self.failedURLString = webView.url?.absoluteString
+                    self.loadError = "页面进程崩溃，已自动恢复过一次仍失败"
+                }
+                return
+            }
+            self.crashReloads[key] = Date()
+            webView.reload()
+        }
+    }
+
+    @MainActor private func checkWhiteScreen(_ webView: WKWebView) {
+        guard let url = webView.url?.absoluteString, url.hasPrefix("http"),
+              !whiteReloaded.contains(url) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak webView] in
+            guard let self, let webView, webView.url?.absoluteString == url, !webView.isLoading else { return }
+            webView.evaluateJavaScript(
+                "(document.body ? document.body.children.length : 0) + '|' + (document.body ? document.body.innerText.trim().length : 0)"
+            ) { result, _ in
+                Task { @MainActor in
+                    guard let text = result as? String else { return }
+                    let parts = text.split(separator: "|").compactMap { Int($0) }
+                    if parts.count == 2, parts[0] == 0, parts[1] == 0 {
+                        self.whiteReloaded.insert(url)
+                        webView.reload()
+                    }
+                }
+            }
+        }
     }
 
     nonisolated private func handleLoadFailure(_ webView: WKWebView, error: Error) {
@@ -493,14 +683,53 @@ extension BrowserStore: WKDownloadDelegate {
     nonisolated func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                               suggestedFilename: String,
                               completionHandler: @escaping (URL?) -> Void) {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        completionHandler(docs?.appendingPathComponent(suggestedFilename))
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var dest = dir.appendingPathComponent(suggestedFilename)
+        let base = dest.deletingPathExtension().lastPathComponent
+        let ext = dest.pathExtension
+        var n = 1
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
+            n += 1
+        }
+        let item = DownloadItem(filename: dest.lastPathComponent,
+                                sourceURL: response.url?.absoluteString ?? "",
+                                filePath: dest.path)
+        Task { @MainActor in
+            self.downloads.insert(item, at: 0)
+            self.downloadIDs[ObjectIdentifier(download)] = item.id
+            self.downloadObs[item.id] = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
+                Task { @MainActor in
+                    guard let self, let i = self.downloads.firstIndex(where: { $0.id == item.id }) else { return }
+                    self.downloads[i].progress = prog.totalUnitCount > 0 ? prog.fractionCompleted : -1
+                }
+            }
+        }
+        completionHandler(dest)
     }
     nonisolated func downloadDidFinish(_ download: WKDownload) {
-        Task { @MainActor in self.loadError = "下载完成，已保存到 App 的文稿目录" }
+        Task { @MainActor in self.finishDownload(download, error: nil) }
     }
     nonisolated func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        Task { @MainActor in self.loadError = "下载失败：\(error.localizedDescription)" }
+        Task { @MainActor in self.finishDownload(download, error: error) }
+    }
+    @MainActor private func finishDownload(_ download: WKDownload, error: Error?) {
+        guard let id = downloadIDs.removeValue(forKey: ObjectIdentifier(download)),
+              let i = downloads.firstIndex(where: { $0.id == id }) else { return }
+        downloadObs[id]?.invalidate(); downloadObs[id] = nil
+        if let error {
+            downloads[i].state = .failed
+            downloads[i].errorMessage = error.localizedDescription
+        } else {
+            downloads[i].state = .finished
+            downloads[i].progress = 1
+        }
+    }
+    func deleteDownload(_ item: DownloadItem) {
+        if let path = item.filePath { try? FileManager.default.removeItem(atPath: path) }
+        downloads.removeAll { $0.id == item.id }
     }
 }
 

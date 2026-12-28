@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 主界面（仿 iOS Safari：底部胶囊地址栏 + 底部工具栏）
 struct ContentView: View {
@@ -10,6 +11,8 @@ struct ContentView: View {
     @State private var showScripts = false
     @State private var showShare = false
     @State private var showVideos = false
+    @State private var showDownloads = false
+    @State private var capsuleDragX: CGFloat = 0
     @FocusState private var addressFocused: Bool
 
     private var isStartPage: Bool { store.activeTab?.urlString == BrowserStore.startPageURL }
@@ -73,6 +76,16 @@ struct ContentView: View {
             VideoSniffSheet().environmentObject(store)
                 .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showDownloads) {
+            DownloadsView().environmentObject(store)
+        }
+        // 双指捏合进标签网格（仿 Safari）
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onEnded { scale in
+                    if scale < 0.65 { store.captureSnapshot(); showTabs = true }
+                }
+        )
     }
 
     private func loadErrorView(_ err: String) -> some View {
@@ -107,9 +120,55 @@ struct ContentView: View {
     private var bottomBar: some View {
         VStack(spacing: 0) {
             addressCapsule
-                .padding(.horizontal, compact ? 72 : 16)
+                .offset(x: capsuleDragX)
+                .padding(.horizontal, compact ? 110 : 16)
                 .padding(.top, compact ? 6 : 8)
                 .padding(.bottom, compact ? 6 : 4)
+                // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24)
+                        .onChanged { v in
+                            if abs(v.translation.width) > abs(v.translation.height) {
+                                capsuleDragX = v.translation.width * 0.35
+                            }
+                        }
+                        .onEnded { v in
+                            capsuleDragX = 0
+                            if v.translation.height < -50,
+                               abs(v.translation.height) > abs(v.translation.width) {
+                                store.captureSnapshot(); showTabs = true
+                            } else if abs(v.translation.width) > 60,
+                                      abs(v.translation.width) > abs(v.translation.height) {
+                                // 左滑下一个，右滑上一个（和 Safari 一致）
+                                store.switchTab(offset: v.translation.width < 0 ? 1 : -1)
+                            }
+                        }
+                )
+                .contextMenu {
+                    if !isStartPage {
+                        Button { UIPasteboard.general.string = store.activeTab?.urlString } label: {
+                            Label("拷贝网址", systemImage: "doc.on.doc")
+                        }
+                        Button { showShare = true } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                        Button { store.toggleBookmark() } label: {
+                            Label(store.isBookmarked ? "取消收藏" : "添加书签", systemImage: "bookmark")
+                        }
+                        Button { store.reload() } label: {
+                            Label("重新载入", systemImage: "arrow.clockwise")
+                        }
+                        Divider()
+                    }
+                    Button { store.newTab() } label: {
+                        Label("新建标签页", systemImage: "plus.square.on.square")
+                    }
+                    Button(role: .destructive) {
+                        if let id = store.activeTabID { store.closeTab(id) }
+                    } label: {
+                        Label("关闭标签页", systemImage: "xmark.square")
+                    }
+                }
             if !compact {
                 toolbar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -148,6 +207,29 @@ struct ContentView: View {
                     Button { showScripts = true } label: {
                         Label("油猴脚本", systemImage: "puzzlepiece.extension")
                     }
+                    Menu {
+                        ForEach([0.5, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
+                            Button { store.setWebRate(r) } label: {
+                                Label(r == 1 ? "1x（正常）" : "\(String(format: "%g", r))x",
+                                      systemImage: store.webRate == r ? "checkmark" : "gauge.with.dots.needle.50percent")
+                            }
+                        }
+                    } label: {
+                        Label("网页视频倍速", systemImage: "gauge.with.dots.needle.50percent")
+                    }
+                    Divider()
+                    Button { store.setAdBlock(!store.adBlockEnabled) } label: {
+                        Label(store.adBlockEnabled ? "广告拦截：开" : "广告拦截：关",
+                              systemImage: store.adBlockEnabled ? "shield.fill" : "shield.slash")
+                    }
+                    Button { store.setDarkWeb(!store.darkWebEnabled) } label: {
+                        Label(store.darkWebEnabled ? "网页深色适配：开" : "网页深色适配：关",
+                              systemImage: "moon")
+                    }
+                    Button { store.setDesktopMode(!store.desktopMode) } label: {
+                        Label(store.desktopMode ? "请求移动网站" : "请求桌面网站",
+                              systemImage: store.desktopMode ? "iphone" : "desktopcomputer")
+                    }
                     Divider()
                     Button { store.toggleBookmark() } label: {
                         Label(store.isBookmarked ? "取消收藏" : "添加书签",
@@ -155,6 +237,10 @@ struct ContentView: View {
                     }
                     Button { showLibrary = true } label: {
                         Label("书签与历史", systemImage: "book")
+                    }
+                    Button { showDownloads = true } label: {
+                        Label(store.downloads.isEmpty ? "下载管理" : "下载管理 (\(store.downloads.count))",
+                              systemImage: "arrow.down.circle")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -346,18 +432,28 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct TabsGridView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
+    @State private var query = ""
+
+    private var filteredTabs: [BrowserTab] {
+        guard !query.isEmpty else { return store.tabs }
+        return store.tabs.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
+                || $0.urlString.localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 16),
                                     GridItem(.flexible(), spacing: 16)], spacing: 20) {
-                    ForEach(store.tabs) { tab in
+                    ForEach(filteredTabs) { tab in
                         tabCard(tab)
                     }
                 }
                 .padding(16)
             }
+            .searchable(text: $query, prompt: "搜索标签页")
             .background(Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -398,21 +494,28 @@ struct TabsGridView: View {
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Color(.tertiarySystemGroupedBackground))
 
-            // 卡片体
+            // 卡片体：有页面快照就显示快照（仿 Safari），没有显示首字母
             ZStack {
                 Color(.secondarySystemGroupedBackground)
-                VStack(spacing: 8) {
-                    Text(String((isStart ? "起" : host(of: tab.urlString)).prefix(1)).uppercased())
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                    if !isStart {
-                        Text(host(of: tab.urlString))
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            .padding(.horizontal, 8)
+                if let snap = store.tabSnapshots[tab.id] {
+                    Image(uiImage: snap)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    VStack(spacing: 8) {
+                        Text(String((isStart ? "起" : host(of: tab.urlString)).prefix(1)).uppercased())
+                            .font(.system(size: 34, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        if !isStart {
+                            Text(host(of: tab.urlString))
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                .padding(.horizontal, 8)
+                        }
                     }
                 }
             }
-            .frame(height: 150)
+            .frame(height: 190)
+            .clipped()
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -433,6 +536,7 @@ struct LibraryView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
     @State private var section = 0
+    @State private var query = ""
     var body: some View {
         NavigationStack {
             VStack {
@@ -441,19 +545,26 @@ struct LibraryView: View {
                 }.pickerStyle(.segmented).padding(.horizontal)
                 List {
                     if section == 0 {
-                        ForEach(store.bookmarks) { b in
+                        ForEach(store.bookmarks.filter {
+                            query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+                                || $0.urlString.localizedCaseInsensitiveContains(query)
+                        }) { b in
                             row(title: b.title, url: b.urlString)
                         }.onDelete { idx in
                             store.bookmarks.remove(atOffsets: idx)
                         }
                     } else {
-                        ForEach(store.history) { h in
+                        ForEach(store.history.filter {
+                            query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+                                || $0.urlString.localizedCaseInsensitiveContains(query)
+                        }) { h in
                             row(title: h.title, url: h.urlString)
                         }.onDelete { idx in
                             store.history.remove(atOffsets: idx)
                         }
                     }
                 }
+                .searchable(text: $query, prompt: section == 0 ? "搜索书签" : "搜索历史记录")
             }
             .navigationTitle("资料库")
             .toolbar {
@@ -538,4 +649,93 @@ struct VideoSniffSheet: View {
             }
         }
     }
+}
+
+// MARK: - 下载管理
+struct DownloadsView: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) var dismiss
+    @State private var shareItem: ShareURL?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if store.downloads.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.largeTitle).foregroundStyle(.secondary)
+                        Text("暂无下载").font(.subheadline)
+                        Text("网页里点下载链接，文件会存到这里。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(24)
+                } else {
+                    List {
+                        ForEach(store.downloads) { item in
+                            HStack(spacing: 12) {
+                                Image(systemName: icon(for: item))
+                                    .font(.title3)
+                                    .foregroundStyle(item.state == .failed ? Color.red : Color.accentColor)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.filename).font(.subheadline).lineLimit(1)
+                                    Text(statusText(item))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    if item.state == .downloading && item.progress >= 0 {
+                                        ProgressView(value: item.progress)
+                                            .progressViewStyle(.linear)
+                                    }
+                                }
+                                Spacer()
+                                if item.state == .finished, let path = item.filePath {
+                                    Button { shareItem = ShareURL(url: URL(fileURLWithPath: path)) } label: {
+                                        Image(systemName: "square.and.arrow.up")
+                                    }
+                                }
+                            }
+                            .swipeActions {
+                                Button(role: .destructive) { store.deleteDownload(item) } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("下载")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+            .sheet(item: $shareItem) { item in
+                ShareSheet(items: [item.url])
+            }
+        }
+    }
+
+    private func icon(for item: DownloadItem) -> String {
+        switch item.state {
+        case .downloading: return "arrow.down.circle"
+        case .finished: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.circle.fill"
+        }
+    }
+    private func statusText(_ item: DownloadItem) -> String {
+        switch item.state {
+        case .downloading:
+            return item.progress >= 0 ? "下载中 \(Int(item.progress * 100))%" : "下载中…"
+        case .finished:
+            if let path = item.filePath,
+               let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 {
+                return "已完成 · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+            }
+            return "已完成"
+        case .failed:
+            return "失败：\(item.errorMessage ?? "未知错误")"
+        }
+    }
+}
+
+struct ShareURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

@@ -1,6 +1,25 @@
 import Foundation
 import AVFoundation
+import AVKit
 import CoreGraphics
+
+/// 小窗/全屏画面比例：原始（黑边）/ 填充（裁切铺满）/ 拉伸（自由变形铺满）
+enum VideoAspectMode: String, CaseIterable {
+    case fit = "原始"
+    case fill = "填充"
+    case stretch = "拉伸"
+    var gravity: AVLayerVideoGravity {
+        switch self {
+        case .fit: return .resizeAspect
+        case .fill: return .resizeAspectFill
+        case .stretch: return .resize
+        }
+    }
+    var next: VideoAspectMode {
+        let all = Self.allCases
+        return all[((all.firstIndex(of: self) ?? 0) + 1) % all.count]
+    }
+}
 
 struct BrowserTab: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -54,6 +73,18 @@ func globToRegex(_ glob: String) -> String {
     return out + "$"
 }
 
+struct DownloadItem: Identifiable, Equatable {
+    enum State: String { case downloading, finished, failed }
+    var id = UUID()
+    var filename: String
+    var sourceURL: String = ""
+    var state: State = .downloading
+    var progress: Double = 0          // 0~1，-1 表示未知总量
+    var filePath: String? = nil
+    var errorMessage: String? = nil
+    var date: Date = Date()
+}
+
 struct SniffedVideo: Identifiable, Hashable {
     var id: String { urlString }
     let urlString: String
@@ -75,6 +106,9 @@ final class FloatingWindow: ObservableObject, Identifiable {
     @Published var isPlaying = true
     @Published var errorMessage: String?
     @Published var isReady = false
+    @Published var rate: Float = 1.0
+    @Published var aspectMode: VideoAspectMode = .fit
+    static let rates: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
     let player: AVPlayer
     private var statusObservation: NSKeyValueObservation?
     private var failObserver: NSObjectProtocol?
@@ -109,7 +143,16 @@ final class FloatingWindow: ObservableObject, Identifiable {
     func toggleMute() { isMuted.toggle(); player.isMuted = isMuted }
     func togglePlay() {
         isPlaying.toggle()
-        if isPlaying { player.play() } else { player.pause() }
+        if isPlaying { player.playImmediately(atRate: rate) } else { player.pause() }
+    }
+    /// 循环切换倍速：0.5 → 1 → 1.25 → 1.5 → 2
+    func cycleRate() {
+        let i = Self.rates.firstIndex(of: rate) ?? 1
+        rate = Self.rates[(i + 1) % Self.rates.count]
+        if isPlaying { player.rate = rate }
+    }
+    var rateLabel: String {
+        rate == 1 ? "1x" : String(format: "%gx", rate)
     }
     func close() {
         statusObservation?.invalidate(); statusObservation = nil

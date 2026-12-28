@@ -5,6 +5,21 @@ import UIKit
 import UserNotifications
 import CryptoKit
 
+/// 网页当前播放视频信息（嗅探 JS 回报，主框架与跨域 iframe 都报）
+struct PlayingVideoInfo {
+    var src: String = ""
+    var page: String = ""
+    var title: String = ""
+    var currentTime: Double = 0
+    var duration: Double = 0      // 0 = 直播/未知
+    var rate: Double = 1
+    var volume: Double = 1
+    var muted: Bool = false
+    var playing: Bool = false
+    var area: Double = 0          // 视频显示面积，多个播放时取最大的
+    var isDirect: Bool { src.hasPrefix("http://") || src.hasPrefix("https://") }
+}
+
 @MainActor
 final class BrowserStore: NSObject, ObservableObject {
     @Published var tabs: [BrowserTab] = [BrowserTab()]
@@ -31,6 +46,15 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var sniffedVideos: [SniffedVideo] = []
     @Published var sniffStatus: String = "还没嗅探"
     @Published var blobDetected = false
+    /// 当前页有视频正在播放（嗅探 JS 全框架回报），底栏上方浮动按钮据此出现
+    @Published var pageVideoPlaying = false
+    /// 弹出小窗失败提示（无直链等），ContentView 弹 alert
+    @Published var popoutMessage: String?
+    /// 最近一次回报的当前播放视频信息（源/进度/倍速/音量）
+    private var lastPlayingInfo: PlayingVideoInfo?
+    /// 按钮触发时收集各框架回报的候选，超时后择优
+    private var popoutCandidates: [PlayingVideoInfo] = []
+    private var popoutCollecting = false
     @Published var loadError: String?
     @Published var barCompact = false
     static let startPageURL = "about:home"
@@ -46,6 +70,13 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var forceLightEnabled = UserDefaults.standard.object(forKey: "forceLight") as? Bool ?? true
     @Published var webRate: Double = 1.0
     @Published var desktopMode = false
+    // 起始页自定义：背景（default / solid:<id> / gradient:<id> / photo）、收藏/经常访问开关
+    @Published var startBackground = UserDefaults.standard.string(forKey: "startBackground") ?? "default"
+    @Published var showStartFavorites = UserDefaults.standard.object(forKey: "showStartFavorites") as? Bool ?? true
+    @Published var showStartFrequent = UserDefaults.standard.object(forKey: "showStartFrequent") as? Bool ?? true
+    /// 背景图版本号：换图后 +1 触发起始页重读沙盒图片
+    @Published var startPhotoVersion = 0
+    private var startPhotoCache: UIImage?
     @Published var tabSnapshots: [UUID: UIImage] = [:]
     private var tabUseOrder: [UUID] = []
     private var adRuleList: WKContentRuleList?
@@ -128,6 +159,7 @@ final class BrowserStore: NSObject, ObservableObject {
             sniffedVideos = []
             blobDetected = false
             sniffStatus = "还没嗅探"
+            pageVideoPlaying = false; lastPlayingInfo = nil
             loadError = nil
             failedURLString = nil
             injectedScriptNames = []
@@ -140,6 +172,7 @@ final class BrowserStore: NSObject, ObservableObject {
         captureSnapshot()
         if id != activeTabID {
             sniffedVideos = []; blobDetected = false; sniffStatus = "还没嗅探"
+            pageVideoPlaying = false; lastPlayingInfo = nil
         }
         activeTabID = id; expandBar(); refreshNavState()
         touchTab(id)
@@ -341,6 +374,7 @@ final class BrowserStore: NSObject, ObservableObject {
         let w = webView(for: tab)
         expandBar()
         sniffedVideos = []; blobDetected = false; sniffStatus = "还没嗅探"
+            pageVideoPlaying = false; lastPlayingInfo = nil
         loadError = nil; failedURLString = nil
         let url: URL?
         if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") {
@@ -380,6 +414,45 @@ final class BrowserStore: NSObject, ObservableObject {
         if let url = Self.makeURL(target) { w.load(URLRequest(url: url)) }
     }
     func dismissLoadError() { loadError = nil; failedURLString = nil }
+
+    // MARK: - 起始页自定义
+    func setStartBackground(_ value: String) {
+        startBackground = value
+        UserDefaults.standard.set(value, forKey: "startBackground")
+    }
+    func setShowStartFavorites(_ on: Bool) {
+        showStartFavorites = on
+        UserDefaults.standard.set(on, forKey: "showStartFavorites")
+    }
+    func setShowStartFrequent(_ on: Bool) {
+        showStartFrequent = on
+        UserDefaults.standard.set(on, forKey: "showStartFrequent")
+    }
+    private var startPhotoURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("start-background.jpg")
+    }
+    /// 相册选图存沙盒（压缩+限尺寸），重启保留；成功后切到 photo 背景立即生效
+    func saveStartPhoto(_ data: Data) {
+        guard let image = UIImage(data: data) else { return }
+        let maxSide: CGFloat = 1600
+        let scale = min(1, maxSide / max(image.size.width, image.size.height))
+        let target = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: target)) }
+        guard let jpeg = resized.jpegData(compressionQuality: 0.85) else { return }
+        try? jpeg.write(to: startPhotoURL, options: .atomic)
+        startPhotoCache = resized
+        startPhotoVersion += 1
+        setStartBackground("photo")
+    }
+    func startPhotoImage() -> UIImage? {
+        if let startPhotoCache { return startPhotoCache }
+        guard let data = try? Data(contentsOf: startPhotoURL),
+              let image = UIImage(data: data) else { return nil }
+        startPhotoCache = image
+        return image
+    }
     func goBack() { activeWebView?.goBack() }
     func goForward() { activeWebView?.goForward() }
     func reload() { activeWebView?.reload() }
@@ -1310,10 +1383,171 @@ final class BrowserStore: NSObject, ObservableObject {
         });
         window.addEventListener('popstate', scheduleScan);
       } catch(e){}
+      // ---- 当前播放状态回报 + 长按弹出小窗（全框架）----
+      function videoInfo(v){
+        var r = {left:0, top:0, width:0, height:0};
+        try { r = v.getBoundingClientRect(); } catch(e){}
+        return {
+          src: v.currentSrc || v.src || '',
+          page: location.href, title: document.title || '',
+          currentTime: isFinite(v.currentTime) ? v.currentTime : 0,
+          duration: isFinite(v.duration) ? v.duration : 0,
+          rate: v.playbackRate || 1, volume: v.volume,
+          muted: !!v.muted, playing: !v.paused && !v.ended,
+          area: Math.round((r.width || 0) * (r.height || 0))
+        };
+      }
+      function bestVideo(onlyPlaying){
+        var best = null, bestArea = -1;
+        document.querySelectorAll('video').forEach(function(v){
+          if (onlyPlaying && (v.paused || v.ended)) return;
+          if (!onlyPlaying && v.readyState === 0 && !v.currentSrc && !v.src) return;
+          var info = videoInfo(v);
+          if (info.area > bestArea) { bestArea = info.area; best = v; }
+        });
+        return best;
+      }
+      function postNative(msg){
+        try { window.webkit.messageHandlers.lebang.postMessage(msg); } catch(e){}
+      }
+      var lastPlayingKey = '';
+      function reportPlaying(){
+        var v = bestVideo(true);
+        if (!v) {
+          if (lastPlayingKey !== 'none') {
+            lastPlayingKey = 'none';
+            postNative({type:'playing', playing:false, page:location.href});
+          }
+          return;
+        }
+        var info = videoInfo(v);
+        var key = info.src + '|' + Math.round(info.currentTime);
+        if (key === lastPlayingKey) return;
+        lastPlayingKey = key;
+        info.type = 'playing';
+        postNative(info);
+      }
+      ['play','playing','pause','ended','volumechange','ratechange'].forEach(function(ev){
+        document.addEventListener(ev, function(e){
+          if (e.target && e.target.tagName === 'VIDEO') {
+            lastPlayingKey = '';
+            setTimeout(reportPlaying, 60);
+          }
+        }, true);
+      });
+      setInterval(reportPlaying, 2000);
+      // 长按视频（约 500ms 未移动）弹出小窗；播放器控制层盖住 video 时按坐标找
+      var lpTimer = null, lpStart = null, lpVideo = null, suppressClickUntil = 0;
+      function videoAtPoint(x, y, target){
+        if (target && target.tagName === 'VIDEO') return target;
+        if (target && target.closest) {
+          var c = target.closest('video');
+          if (c) return c;
+        }
+        try {
+          var els = document.elementsFromPoint(x, y) || [];
+          for (var i = 0; i < els.length; i++) {
+            if (els[i].tagName === 'VIDEO') return els[i];
+          }
+        } catch(e){}
+        // 控制层是兄弟节点时：找包含该坐标的最大 video
+        var found = null, foundArea = -1;
+        document.querySelectorAll('video').forEach(function(v){
+          var r = v.getBoundingClientRect();
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && r.width * r.height > foundArea) {
+            foundArea = r.width * r.height; found = v;
+          }
+        });
+        return found;
+      }
+      function cancelLongPress(){
+        if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+        lpStart = null; lpVideo = null;
+      }
+      document.addEventListener('touchstart', function(e){
+        try {
+          if (!e.touches || e.touches.length !== 1) { cancelLongPress(); return; }
+          var t = e.touches[0];
+          var v = videoAtPoint(t.clientX, t.clientY, e.target);
+          if (!v || (v.readyState === 0 && !v.currentSrc && !v.src)) return;
+          var r = v.getBoundingClientRect();
+          if (r.width < 80 || r.height < 50) return;
+          lpStart = {x: t.clientX, y: t.clientY};
+          lpVideo = v;
+          if (lpTimer) clearTimeout(lpTimer);
+          lpTimer = setTimeout(function(){
+            lpTimer = null;
+            if (!lpVideo) return;
+            var info = videoInfo(lpVideo);
+            info.type = 'popout';
+            suppressClickUntil = Date.now() + 900;
+            postNative(info);
+            lpStart = null; lpVideo = null;
+          }, 500);
+        } catch(err){}
+      }, true);
+      document.addEventListener('touchmove', function(e){
+        if (!lpStart || !e.touches || !e.touches.length) return;
+        var t = e.touches[0];
+        if (Math.abs(t.clientX - lpStart.x) > 12 || Math.abs(t.clientY - lpStart.y) > 12) {
+          cancelLongPress();
+        }
+      }, true);
+      document.addEventListener('touchend', cancelLongPress, true);
+      document.addEventListener('touchcancel', cancelLongPress, true);
+      // 长按触发后吞掉随后的 click/contextmenu，避免网页暂停或弹自己的长按菜单
+      document.addEventListener('click', function(e){
+        if (Date.now() < suppressClickUntil) {
+          e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+          suppressClickUntil = 0;
+        }
+      }, true);
+      document.addEventListener('contextmenu', function(e){
+        if (Date.now() < suppressClickUntil) {
+          e.preventDefault(); e.stopPropagation();
+        }
+      }, true);
+      window.__lebangPausePlaying = function(){
+        document.querySelectorAll('video').forEach(function(v){
+          try { if (!v.paused) v.pause(); } catch(e){}
+        });
+        lastPlayingKey = '';
+        setTimeout(reportPlaying, 80);
+        try {
+          document.querySelectorAll('iframe').forEach(function(f){
+            try { f.contentWindow.postMessage({__lebangPause:1}, '*'); } catch(e){}
+          });
+        } catch(e){}
+      };
+      window.__lebangPopoutCurrent = function(){
+        var v = bestVideo(true) || bestVideo(false);
+        if (v) {
+          var info = videoInfo(v);
+          info.type = 'popout';
+          postNative(info);
+        }
+        try {
+          document.querySelectorAll('iframe').forEach(function(f){
+            try { f.contentWindow.postMessage({__lebangPopoutQuery:1}, '*'); } catch(e){}
+          });
+        } catch(e){}
+      };
       // 主框架手动重新嗅探时广播给所有 iframe（跨域 iframe 靠自己的嗅探器回报）
       window.addEventListener('message', function(e){
         try {
-          if (e.data && e.data.__lebangCollect) {
+          if (e.data && e.data.__lebangPause) {
+            window.__lebangPausePlaying();
+          } else if (e.data && e.data.__lebangPopoutQuery) {
+            var v = bestVideo(true);
+            if (v) {
+              var info = videoInfo(v);
+              info.type = 'popout';
+              postNative(info);
+            }
+            document.querySelectorAll('iframe').forEach(function(f){
+              try { f.contentWindow.postMessage({__lebangPopoutQuery:1}, '*'); } catch(err){}
+            });
+          } else if (e.data && e.data.__lebangCollect) {
             Object.keys(seen).forEach(function(u){ report(u, true, seen[u]); });
             scanDOM(); scanPerformance();
           }
@@ -1370,7 +1604,8 @@ final class BrowserStore: NSObject, ObservableObject {
     }
 
     // MARK: - Floating windows
-    func openFloating(_ video: SniffedVideo) {
+    func openFloating(_ video: SniffedVideo, startTime: Double = 0,
+                      rate: Double = 1, volume: Double = 1, muted: Bool = false) {
         guard let url = URL(string: video.urlString) else { return }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -1397,8 +1632,11 @@ final class BrowserStore: NSObject, ObservableObject {
                 if !matched.isEmpty {
                     h["Cookie"] = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
                 }
-                self.floatingWindows.append(FloatingWindow(url: url, title: title,
-                                              index: self.floatingWindows.count, headers: h))
+                self.floatingWindows.append(FloatingWindow(
+                    url: url, title: title,
+                    index: self.floatingWindows.count, headers: h,
+                    startTime: startTime, startRate: Float(rate),
+                    startVolume: Float(volume), startMuted: muted))
             }
         }
     }
@@ -1411,6 +1649,126 @@ final class BrowserStore: NSObject, ObservableObject {
         guard let i = floatingWindows.firstIndex(where: { $0.id == id }),
               i != floatingWindows.count - 1 else { return }
         let w = floatingWindows.remove(at: i); floatingWindows.append(w)
+    }
+
+    /// 按钮触发：询问主框架+所有 iframe 当前播放源，收集约 0.65s 后择优弹出；
+    /// 无回报则用最近播放信息/嗅探列表兜底，实在没有直链就提示，不假装成功
+    func popoutCurrentVideo() {
+        guard let w = activeWebView else {
+            popoutMessage = "当前没有网页"
+            return
+        }
+        popoutCandidates = []
+        popoutCollecting = true
+        w.evaluateJavaScript("typeof window.__lebangPopoutCurrent === 'function'",
+                             in: nil, in: .page) { [weak self, weak w] result in
+            guard let self, let w else { return }
+            let hasSniffer = (try? result.get() as? Bool) == true
+            if !hasSniffer {
+                w.evaluateJavaScript(Self.snifferJS, in: nil, in: .page) { _ in }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hasSniffer ? 0 : 0.4)) {
+                w.evaluateJavaScript("window.__lebangPopoutCurrent && window.__lebangPopoutCurrent()",
+                                     in: nil, in: .page) { _ in }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+            guard let self, self.popoutCollecting else { return }
+            self.popoutCollecting = false
+            let best = self.popoutCandidates.max { a, b in
+                if a.playing != b.playing { return !a.playing }
+                if a.isDirect != b.isDirect { return !a.isDirect }
+                return a.area < b.area
+            }
+            self.resolvePopout(best ?? self.lastPlayingInfo, allowRetry: true)
+        }
+    }
+
+    /// 长按回报/按钮收集到的候选统一走这里取源弹出
+    func handlePopoutRequest(_ info: PlayingVideoInfo) {
+        if popoutCollecting {
+            popoutCandidates.append(info)
+        } else {
+            resolvePopout(info, allowRetry: true)
+        }
+    }
+
+    private func resolvePopout(_ info: PlayingVideoInfo?, allowRetry: Bool) {
+        // 1) 当前播放 video 的直链 currentSrc 优先
+        if let info, info.isDirect {
+            let kind = Self.kindOfURLString(info.src)
+            let video = SniffedVideo(urlString: info.src, kind: kind,
+                                     pageURL: info.page, title: info.title)
+            popout(video, info: info)
+            return
+        }
+        // 2) blob/无直链：用嗅探列表，优先同站、可播格式（m3u8/mp4）、排序最优
+        let playable = sniffedVideos.filter { ["m3u8", "mp4"].contains($0.kind) }
+        let pool = playable.isEmpty ? sniffedVideos : playable
+        let infoHost = info.flatMap { URL(string: $0.page)?.host }
+        let sameHost = pool.filter { URL(string: $0.pageURL)?.host == infoHost && infoHost != nil }
+        if let video = (sameHost.first ?? pool.first) {
+            popout(video, info: info)
+            return
+        }
+        // 3) 还没有直链：先全量嗅探一遍再试一次，仍没有就明说
+        if allowRetry {
+            collectVideos { [weak self] in
+                self?.resolvePopout(info, allowRetry: false)
+            }
+            return
+        }
+        popoutMessage = "未嗅探到直链，先播放等画面出来再试"
+    }
+
+    private func popout(_ video: SniffedVideo, info: PlayingVideoInfo?) {
+        // 同一源已开着小窗：置顶即可，不重复开
+        if let existing = floatingWindows.first(where: { $0.url.absoluteString == video.urlString }) {
+            bringToFront(existing.id)
+            pausePageVideos()
+            return
+        }
+        // 续播进度：点播且未接近结尾才 seek，直播不 seek
+        var start: Double = 0
+        if let info, info.duration > 0, info.currentTime > 1,
+           info.currentTime < info.duration - 2 {
+            start = info.currentTime
+        }
+        openFloating(video, startTime: start,
+                     rate: info?.rate ?? 1, volume: info?.volume ?? 1,
+                     muted: info?.muted ?? false)
+        // 网页原视频暂停，避免双声；关小窗不自动恢复，用户自己点播放
+        pausePageVideos()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private func pausePageVideos() {
+        guard let w = activeWebView else { return }
+        w.evaluateJavaScript("typeof window.__lebangPausePlaying === 'function'",
+                             in: nil, in: .page) { [weak w] result in
+            guard let w else { return }
+            let hasSniffer = (try? result.get() as? Bool) == true
+            if !hasSniffer {
+                w.evaluateJavaScript(Self.snifferJS, in: nil, in: .page) { _ in }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hasSniffer ? 0 : 0.35)) {
+                w.evaluateJavaScript("window.__lebangPausePlaying && window.__lebangPausePlaying()",
+                                     in: nil, in: .page) { _ in }
+            }
+        }
+        pageVideoPlaying = false
+    }
+
+    private static func kindOfURLString(_ s: String) -> String {
+        let path = s.split(separator: "?").first.map(String.init) ?? s
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "m3u8": return "m3u8"
+        case "mpd": return "mpd"
+        case "webm": return "webm"
+        case "flv": return "flv"
+        default: return "mp4"
+        }
     }
 
     // MARK: - 广告拦截 / 深色 / 倍速 / 桌面模式
@@ -1880,8 +2238,41 @@ extension BrowserStore: WKScriptMessageHandler {
                     title: body["title"] as? String ?? ""))
             } else if type == "blob" {
                 if fromActive { self.blobDetected = true }
+            } else if type == "playing" {
+                guard fromActive else { return }
+                if (body["playing"] as? Bool) == true {
+                    let info = Self.playingInfo(from: body)
+                    self.lastPlayingInfo = info
+                    if !self.pageVideoPlaying { self.pageVideoPlaying = true }
+                } else if self.lastPlayingInfo?.page == (body["page"] as? String) {
+                    // 该框架已无播放视频；主框架/其他 iframe 若还在播会再回报置 true
+                    self.pageVideoPlaying = false
+                }
+            } else if type == "popout" {
+                guard fromActive else { return }
+                self.handlePopoutRequest(Self.playingInfo(from: body))
             }
         }
+    }
+}
+
+extension BrowserStore {
+    static func playingInfo(from body: [String: Any]) -> PlayingVideoInfo {
+        func num(_ key: String) -> Double {
+            (body[key] as? NSNumber)?.doubleValue ?? 0
+        }
+        var info = PlayingVideoInfo()
+        info.src = body["src"] as? String ?? ""
+        info.page = body["page"] as? String ?? ""
+        info.title = body["title"] as? String ?? ""
+        info.currentTime = num("currentTime")
+        info.duration = num("duration")
+        info.rate = num("rate") > 0 ? num("rate") : 1
+        info.volume = body["volume"] == nil ? 1 : num("volume")
+        info.muted = (body["muted"] as? Bool) ?? false
+        info.playing = (body["playing"] as? Bool) ?? false
+        info.area = num("area")
+        return info
     }
 }
 

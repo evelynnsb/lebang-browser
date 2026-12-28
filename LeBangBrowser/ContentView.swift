@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 
 // MARK: - 主界面（仿 iOS Safari：底部胶囊地址栏 + 底部工具栏）
 struct ContentView: View {
@@ -12,6 +13,7 @@ struct ContentView: View {
     @State private var showShare = false
     @State private var showVideos = false
     @State private var showDownloads = false
+    @State private var showStartSettings = false
     @State private var barDragX: CGFloat = 0
     @State private var barDragY: CGFloat = 0
     // 0 未判定 / 1 横向切标签 / 2 纵向上滑进标签网格（方向锁定，防误触）
@@ -56,7 +58,8 @@ struct ContentView: View {
         ZStack(alignment: .bottom) {
             ZStack(alignment: .top) {
                     if isStartPage {
-                        StartPageView { url in store.navigate(url) }
+                        StartPageView(open: { url in store.navigate(url) },
+                                      onEdit: { showStartSettings = true })
                             .environmentObject(store)
                     } else if let tab = store.activeTab {
                         WebViewContainer(tab: tab).id(tab.id)
@@ -80,11 +83,19 @@ struct ContentView: View {
             .opacity(1 - 0.12 * tabDragProgress)
             // 底栏悬浮在网页之上（仿 Safari），收缩时网页不重新布局
             VStack(spacing: 0) {
-                if !store.sniffedVideos.isEmpty && !isStartPage {
+                if (!store.sniffedVideos.isEmpty || store.pageVideoPlaying) && !isStartPage {
                     HStack {
                         Spacer()
-                        Button { store.collectVideos { showVideos = true } } label: {
-                            Label("小窗播放 (\(store.sniffedVideos.count))",
+                        // 播放中点按直接把当前播放内容弹出小窗（续播进度）；
+                        // 未播放时打开嗅探列表选源。只有一个按钮，不重复出现
+                        Button {
+                            if store.pageVideoPlaying {
+                                store.popoutCurrentVideo()
+                            } else {
+                                store.collectVideos { showVideos = true }
+                            }
+                        } label: {
+                            Label(store.pageVideoPlaying ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))",
                                   systemImage: "play.rectangle.on.rectangle.fill")
                                 .font(.subheadline.bold())
                                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -105,6 +116,7 @@ struct ContentView: View {
             // 只靠各栏自己的 padding.bottom 10 留小间距，贴近原生 Safari
             .ignoresSafeArea(.container, edges: .bottom)
             .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
+            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.pageVideoPlaying)
             .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
@@ -130,6 +142,12 @@ struct ContentView: View {
         } message: {
             Text(store.scriptInstallError ?? "")
         }
+        .alert("小窗播放", isPresented: Binding(get: { store.popoutMessage != nil },
+                                              set: { if !$0 { store.popoutMessage = nil } })) {
+            Button("好", role: .cancel) { store.popoutMessage = nil }
+        } message: {
+            Text(store.popoutMessage ?? "")
+        }
         .sheet(isPresented: $showShare) {
             if let u = URL(string: store.activeTab?.urlString ?? ""), !isStartPage {
                 ShareSheet(items: [u])
@@ -141,6 +159,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showDownloads) {
             DownloadsView().environmentObject(store)
+        }
+        .sheet(isPresented: $showStartSettings) {
+            StartPageSettingsView().environmentObject(store)
+                .presentationDetents([.medium, .large])
         }
         // 注意：不要在根视图挂 simultaneousGesture（捏合进网格曾在此）——
         // 它覆盖全屏，会与底栏按钮/上滑手势及小窗捏合互相干扰，底栏三件套一起失效。
@@ -389,8 +411,11 @@ struct ContentView: View {
                         Label("书签与历史", systemImage: "book")
                     }
                     Divider()
+                    Button { store.popoutCurrentVideo() } label: {
+                        Label("弹出小窗播放", systemImage: "play.rectangle.on.rectangle.fill")
+                    }.disabled(isStartPage)
                     Button { store.collectVideos { showVideos = true } } label: {
-                        Label(store.sniffedVideos.isEmpty ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))", systemImage: "play.rectangle.on.rectangle")
+                        Label(store.sniffedVideos.isEmpty ? "小窗播放列表" : "小窗播放列表 (\(store.sniffedVideos.count))", systemImage: "play.rectangle.on.rectangle")
                     }
                     Button { showScripts = true } label: {
                         Label(store.injectedScriptNames.isEmpty
@@ -431,6 +456,9 @@ struct ContentView: View {
                     Button { store.setDesktopMode(!store.desktopMode) } label: {
                         Label(store.desktopMode ? "请求移动网站" : "请求桌面网站",
                               systemImage: store.desktopMode ? "iphone" : "desktopcomputer")
+                    }
+                    Button { showStartSettings = true } label: {
+                        Label("起始页设置", systemImage: "photo.on.rectangle.angled")
                     }
                     Button { showDownloads = true } label: {
                         Label(store.downloads.isEmpty ? "下载管理" : "下载管理 (\(store.downloads.count))",
@@ -596,6 +624,7 @@ struct FaviconView: View {
 struct StartPageView: View {
     @EnvironmentObject var store: BrowserStore
     let open: (String) -> Void
+    var onEdit: () -> Void = {}
 
     private let defaults: [(String, String)] = [
         ("Google", "https://www.google.com"),
@@ -609,38 +638,75 @@ struct StartPageView: View {
     ]
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 20), count: 4)
 
+    /// 深色背景（深色纯色/渐变/照片）上文字改白+阴影，保证可读
+    private var darkBackground: Bool {
+        StartBackgrounds.isDark(store.startBackground)
+    }
+    private var titleColor: Color { darkBackground ? .white : .primary }
+    private var itemColor: Color { darkBackground ? .white : .primary }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                section(title: "收藏夹",
-                        items: store.bookmarks.isEmpty
-                            ? defaults.map { ($0.0, $0.1) }
-                            : store.bookmarks.prefix(8).map { ($0.title.isEmpty ? host(of: $0.urlString) : $0.title, $0.urlString) })
-                if !store.history.isEmpty {
-                    section(title: "经常访问",
-                            items: store.history.prefix(8).map {
-                                ($0.title.isEmpty ? host(of: $0.urlString) : $0.title, $0.urlString)
-                            })
+        ZStack(alignment: .topTrailing) {
+            StartBackgroundView(value: store.startBackground,
+                                photoVersion: store.startPhotoVersion)
+                .ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    if store.showStartFavorites {
+                        section(title: "收藏夹",
+                                items: store.bookmarks.isEmpty
+                                    ? defaults.map { ($0.0, $0.1) }
+                                    : store.bookmarks.prefix(8).map { ($0.title.isEmpty ? host(of: $0.urlString) : $0.title, $0.urlString) })
+                    }
+                    if store.showStartFrequent && !store.history.isEmpty {
+                        section(title: "经常访问",
+                                items: store.history.prefix(8).map {
+                                    ($0.title.isEmpty ? host(of: $0.urlString) : $0.title, $0.urlString)
+                                })
+                    }
+                    if !store.showStartFavorites && !store.showStartFrequent {
+                        Text("收藏和经常访问已隐藏，点右上角齿轮可恢复")
+                            .font(.subheadline)
+                            .foregroundStyle(darkBackground ? Color.white.opacity(0.85) : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 60)
+                    }
+                    Spacer(minLength: 40)
                 }
-                Spacer(minLength: 40)
+                .padding(.horizontal, 24)
+                .padding(.top, 32)
+                .padding(.bottom, 76)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 32)
-            .padding(.bottom, 76)
+            Button { onEdit() } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(darkBackground ? Color.white : Color.secondary)
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .shadow(color: .black.opacity(darkBackground ? 0.25 : 0.08), radius: 4, y: 1)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 16)
+            .padding(.top, 6)
+            .accessibilityLabel("起始页设置")
         }
-        .background(Color(.systemGroupedBackground))
     }
 
     private func section(title: String, items: [(String, String)]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(title).font(.system(size: 22, weight: .bold))
+            Text(title)
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(titleColor)
+                .shadow(color: .black.opacity(darkBackground ? 0.35 : 0), radius: 3, y: 1)
             LazyVGrid(columns: columns, spacing: 20) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     Button { open(item.1) } label: {
                         VStack(spacing: 6) {
                             FaviconView(title: item.0, urlString: item.1, size: 64)
                             Text(item.0)
-                                .font(.caption).foregroundStyle(.primary)
+                                .font(.caption)
+                                .foregroundStyle(itemColor)
+                                .shadow(color: .black.opacity(darkBackground ? 0.45 : 0), radius: 2, y: 1)
                                 .lineLimit(1).truncationMode(.tail)
                         }
                     }
@@ -651,6 +717,164 @@ struct StartPageView: View {
     }
 
     private func host(of s: String) -> String { URL(string: s)?.host ?? s }
+}
+
+// MARK: - 起始页背景预设与设置
+enum StartBackgrounds {
+    struct Preset: Identifiable {
+        let id: String          // solid:<id> / gradient:<id>
+        let name: String
+        let colors: [Color]
+        let dark: Bool
+    }
+    static let solids: [Preset] = [
+        Preset(id: "solid:white", name: "白色", colors: [.white], dark: false),
+        Preset(id: "solid:gray", name: "浅灰", colors: [Color(red: 0.93, green: 0.94, blue: 0.96)], dark: false),
+        Preset(id: "solid:blue", name: "浅蓝", colors: [Color(red: 0.85, green: 0.92, blue: 1.0)], dark: false),
+        Preset(id: "solid:pink", name: "浅粉", colors: [Color(red: 1.0, green: 0.89, blue: 0.93)], dark: false),
+        Preset(id: "solid:dark", name: "深灰", colors: [Color(red: 0.13, green: 0.13, blue: 0.15)], dark: true),
+        Preset(id: "solid:navy", name: "深蓝", colors: [Color(red: 0.05, green: 0.12, blue: 0.28)], dark: true),
+    ]
+    static let gradients: [Preset] = [
+        Preset(id: "gradient:bluePurple", name: "蓝紫",
+               colors: [Color(red: 0.25, green: 0.45, blue: 0.95), Color(red: 0.55, green: 0.30, blue: 0.90)], dark: true),
+        Preset(id: "gradient:sunset", name: "日落",
+               colors: [Color(red: 0.98, green: 0.55, blue: 0.30), Color(red: 0.92, green: 0.30, blue: 0.55)], dark: true),
+        Preset(id: "gradient:teal", name: "青绿",
+               colors: [Color(red: 0.10, green: 0.75, blue: 0.65), Color(red: 0.10, green: 0.45, blue: 0.75)], dark: true),
+        Preset(id: "gradient:space", name: "深空",
+               colors: [Color(red: 0.04, green: 0.06, blue: 0.16), Color(red: 0.16, green: 0.10, blue: 0.32)], dark: true),
+        Preset(id: "gradient:peach", name: "蜜桃",
+               colors: [Color(red: 1.0, green: 0.85, blue: 0.75), Color(red: 1.0, green: 0.70, blue: 0.85)], dark: false),
+    ]
+    static func preset(_ value: String) -> Preset? {
+        (solids + gradients).first { $0.id == value }
+    }
+    static func isDark(_ value: String) -> Bool {
+        if value == "photo" { return true }
+        return preset(value)?.dark ?? false
+    }
+}
+
+struct StartBackgroundView: View {
+    @EnvironmentObject var store: BrowserStore
+    let value: String
+    var photoVersion: Int = 0
+
+    var body: some View {
+        Group {
+            if value == "photo", let image = store.startPhotoImage() {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .overlay(Color.black.opacity(0.22))
+            } else if let preset = StartBackgrounds.preset(value) {
+                if preset.colors.count > 1 {
+                    LinearGradient(colors: preset.colors,
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                } else {
+                    preset.colors[0]
+                }
+            } else {
+                Color(.systemGroupedBackground)
+            }
+        }
+        .id("\(value)-\(photoVersion)")
+    }
+}
+
+struct StartPageSettingsView: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) var dismiss
+    @State private var photoItem: PhotosPickerItem?
+
+    private let swatchColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("显示") {
+                    Toggle("收藏", isOn: Binding(
+                        get: { store.showStartFavorites },
+                        set: { store.setShowStartFavorites($0) }))
+                    Toggle("经常访问", isOn: Binding(
+                        get: { store.showStartFrequent },
+                        set: { store.setShowStartFrequent($0) }))
+                }
+                Section("背景") {
+                    LazyVGrid(columns: swatchColumns, spacing: 14) {
+                        swatch(value: "default", name: "默认") {
+                            Color(.systemGroupedBackground)
+                        }
+                        ForEach(StartBackgrounds.solids) { preset in
+                            swatch(value: preset.id, name: preset.name) { preset.colors[0] }
+                        }
+                        ForEach(StartBackgrounds.gradients) { preset in
+                            swatch(value: preset.id, name: preset.name) {
+                                LinearGradient(colors: preset.colors,
+                                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                            }
+                        }
+                        if store.startBackground == "photo" || store.startPhotoImage() != nil {
+                            swatch(value: "photo", name: "照片") {
+                                if let image = store.startPhotoImage() {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                } else {
+                                    Color.gray
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    PhotosPicker(selection: $photoItem, matching: .images) {
+                        Label("从相册选图", systemImage: "photo.on.rectangle")
+                    }
+                    if store.startBackground != "default" {
+                        Button("恢复默认背景", role: .destructive) {
+                            store.setStartBackground("default")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("起始页设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onChange(of: photoItem) { _, item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        store.saveStartPhoto(data)
+                    }
+                    photoItem = nil
+                }
+            }
+        }
+    }
+
+    private func swatch<Content: View>(value: String, name: String,
+                                       @ViewBuilder content: () -> Content) -> some View {
+        Button { store.setStartBackground(value) } label: {
+            VStack(spacing: 5) {
+                content()
+                    .frame(height: 52)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(store.startBackground == value ? Color.accentColor : Color.primary.opacity(0.12),
+                                    lineWidth: store.startBackground == value ? 2.5 : 1))
+                Text(name)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 // MARK: - 分享

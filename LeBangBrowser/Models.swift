@@ -242,7 +242,9 @@ final class FloatingWindow: ObservableObject, Identifiable {
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
 
-    init(url: URL, title: String, index: Int, headers: [String: String] = [:]) {
+    init(url: URL, title: String, index: Int, headers: [String: String] = [:],
+         startTime: Double = 0, startRate: Float = 1.0,
+         startVolume: Float = 1.0, startMuted: Bool = false) {
         self.url = url
         self.title = title
         self.position = CGPoint(x: 170 + CGFloat(index % 3) * 22, y: 240 + CGFloat(index % 4) * 34)
@@ -251,7 +253,11 @@ final class FloatingWindow: ObservableObject, Identifiable {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 4
         self.player = AVPlayer(playerItem: item)
-        player.isMuted = false
+        // 网页弹出小窗时带过来倍速/音量/静音状态
+        self.rate = startRate > 0 ? startRate : 1.0
+        self.isMuted = startMuted
+        player.isMuted = startMuted
+        player.volume = min(max(startVolume, 0), 1)
         player.automaticallyWaitsToMinimizeStalling = true
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
@@ -285,7 +291,20 @@ final class FloatingWindow: ObservableObject, Identifiable {
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
             Task { @MainActor in self?.updateTimes() }
         }
-        player.play()
+        // 从网页当前播放进度继续（直播/未知时长不 seek，避免跳到错误位置）
+        if startTime > 1, startTime.isFinite {
+            currentTime = startTime
+            let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+            player.seek(to: CMTime(seconds: startTime, preferredTimescale: 600),
+                        toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.isPlaying else { return }
+                    self.player.playImmediately(atRate: self.rate)
+                }
+            }
+        } else {
+            player.playImmediately(atRate: rate)
+        }
     }
     /// 刷新进度/时长/缓冲/直播判定；拖动进度条时不覆盖当前时间显示
     func updateTimes() {

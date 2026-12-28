@@ -426,6 +426,10 @@ struct ContentView: View {
                         Label(store.forceLightEnabled ? "强制浅色模式：开" : "强制浅色模式：关",
                               systemImage: store.forceLightEnabled ? "sun.max.fill" : "sun.max")
                     }
+                    Button { store.setOpenLinksInNewTab(!store.openLinksInNewTab) } label: {
+                        Label(store.openLinksInNewTab ? "链接在新标签打开：开" : "链接在新标签打开：关",
+                              systemImage: store.openLinksInNewTab ? "plus.square.on.square.fill" : "plus.square.on.square")
+                    }
                     Button { store.setDesktopMode(!store.desktopMode) } label: {
                         Label(store.desktopMode ? "请求移动网站" : "请求桌面网站",
                               systemImage: store.desktopMode ? "iphone" : "desktopcomputer")
@@ -729,23 +733,30 @@ struct StartBackgroundView: View {
     var photoVersion: Int = 0
 
     var body: some View {
-        Group {
-            if value == "photo", let image = store.startPhotoImage() {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .overlay(Color.black.opacity(0.22))
-            } else if let preset = StartBackgrounds.preset(value) {
-                if preset.colors.count > 1 {
-                    LinearGradient(colors: preset.colors,
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+        // GeometryReader + ignoresSafeArea 拿到物理全屏尺寸，背景 aspectFill
+        // 铺满到四边（上下左右无白边）；内容与齿轮仍在安全区内排版
+        GeometryReader { geo in
+            Group {
+                if value == "photo", let image = store.startPhotoImage() {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .overlay(Color.black.opacity(0.22))
+                } else if let preset = StartBackgrounds.preset(value) {
+                    if preset.colors.count > 1 {
+                        LinearGradient(colors: preset.colors,
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    } else {
+                        preset.colors[0]
+                    }
                 } else {
-                    preset.colors[0]
+                    Color(.systemGroupedBackground)
                 }
-            } else {
-                Color(.systemGroupedBackground)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
+        .ignoresSafeArea()
         .id("\(value)-\(photoVersion)")
     }
 }

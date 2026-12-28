@@ -23,6 +23,35 @@ struct ContentView: View {
     private var isStartPage: Bool { store.activeTab?.urlString == BrowserStore.startPageURL }
     private var compact: Bool { store.barCompact && !editingAddress }
 
+    /// 状态栏高度（顶部安全区）：横屏为 0，旋转后随布局重算
+    private var topSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
+            .first ?? 0
+    }
+
+    /// 状态栏区域毛玻璃背景（仿 Safari）：网页从状态栏下方开始，
+    /// 状态栏底下是毛玻璃条而不是网页内容，时间/信号始终清晰。
+    /// 起始页（自有背景）与标签网格（渐变已延伸到顶部）不加；
+    /// 全屏视频是独立 fullScreenCover 且隐藏状态栏，不受影响。
+    @ViewBuilder
+    private var statusBarBackdrop: some View {
+        if !isStartPage && !showTabs && topSafeInset > 0 {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 0.5)
+                }
+                .frame(height: topSafeInset)
+                .frame(maxWidth: .infinity)
+                // overlay 顶部对齐在安全区顶边，上移一个状态栏高度正好填满状态栏区域
+                .offset(y: -topSafeInset)
+                .allowsHitTesting(false)
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             ZStack(alignment: .top) {
@@ -31,7 +60,9 @@ struct ContentView: View {
                             .environmentObject(store)
                     } else if let tab = store.activeTab {
                         WebViewContainer(tab: tab).id(tab.id)
-                            .ignoresSafeArea(.container, edges: [.top, .bottom])
+                            // 只忽略底部（底栏悬浮贴底）：顶部必须尊重安全区，
+                            // 否则网页顶栏会钻到状态栏时间/信号下面重叠（B站实测）
+                            .ignoresSafeArea(.container, edges: .bottom)
                     }
                     if store.isLoading && !isStartPage {
                         ProgressView(value: store.progress)
@@ -83,6 +114,7 @@ struct ContentView: View {
                     .zIndex(200)
             }
         }
+        .overlay(alignment: .top) { statusBarBackdrop }
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(store) }
         .sheet(isPresented: $showScripts) { ScriptManagerView().environmentObject(store) }
         .sheet(item: Binding(get: { store.pendingScriptInstall },

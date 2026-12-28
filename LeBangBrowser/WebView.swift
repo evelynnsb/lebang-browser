@@ -6,7 +6,20 @@ import AVKit
 struct WebViewContainer: UIViewRepresentable {
     @EnvironmentObject var store: BrowserStore
     let tab: BrowserTab
-    func makeUIView(context: Context) -> WKWebView { store.webView(for: tab) }
+    func makeUIView(context: Context) -> WKWebView {
+        let w = store.webView(for: tab)
+        // 网页顶部对齐安全区下沿：禁止系统再自动加顶部 inset（会留白边/双重偏移），
+        // 顶部 inset 恒为 0，页面（含 fixed 顶栏）从状态栏下方开始，不与时间/信号重叠。
+        // 底部 inset 由 BrowserStore 手动设（给悬浮底栏留位），这里不动。
+        w.scrollView.contentInsetAdjustmentBehavior = .never
+        w.scrollView.contentInset.top = 0
+        w.scrollView.verticalScrollIndicatorInsets.top = 0
+        // 加载/滚动回弹时露出的是页面协调的系统背景，而不是透明黑
+        w.isOpaque = true
+        w.backgroundColor = .systemBackground
+        w.scrollView.backgroundColor = .systemBackground
+        return w
+    }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 

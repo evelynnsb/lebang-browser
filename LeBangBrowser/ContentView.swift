@@ -48,8 +48,6 @@ struct ContentView: View {
                 }
                 .frame(height: topSafeInset)
                 .frame(maxWidth: .infinity)
-                // overlay 顶部对齐在安全区顶边，上移一个状态栏高度正好填满状态栏区域
-                .offset(y: -topSafeInset)
                 .allowsHitTesting(false)
         }
     }
@@ -63,12 +61,13 @@ struct ContentView: View {
                             .environmentObject(store)
                     } else if let tab = store.activeTab {
                         WebViewContainer(tab: tab).id(tab.id)
-                            // 只忽略底部（底栏悬浮贴底）：顶部必须尊重安全区，
+                            // 根视图忽略安全区后，网页顶部显式留出状态栏高度，
                             // 否则网页顶栏会钻到状态栏时间/信号下面重叠（B站实测）
-                            .ignoresSafeArea(.container, edges: .bottom)
+                            .padding(.top, topSafeInset)
                     }
                     if store.isLoading && !isStartPage {
                         ProgressView(value: store.progress)
+                            .padding(.top, topSafeInset)
                             .progressViewStyle(.linear)
                             .tint(.accentColor)
                             .allowsHitTesting(false)
@@ -112,9 +111,8 @@ struct ContentView: View {
             .offset(y: barDragY)
             .scaleEffect(1 + 0.03 * tabDragProgress, anchor: .bottom)
             .zIndex(150)
-            // 贴到屏幕最下边：忽略底部安全区（原来被 home indicator 安全区顶起约 34pt，显得靠上），
-            // 只靠各栏自己的 padding.bottom 10 留小间距，贴近原生 Safari
-            .ignoresSafeArea(.container, edges: .bottom)
+            // 根视图已忽略安全区，底栏靠自身 padding.bottom 12 距物理底边，
+            // 完整显示不裁切（旧版此处再 ignoresSafeArea 会把底栏顶出屏幕下沿）
             .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
             .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.pageVideoPlaying)
             .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
@@ -130,6 +128,10 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) { statusBarBackdrop }
+        // 统一忽略容器安全区，顶部/底部间距全部显式控制：
+        // 网页/齿轮/搜索栏留 topSafeInset，底栏距物理底边 12pt 完整显示。
+        // 键盘安全区不受影响，编辑地址时底栏仍随键盘上移。
+        .ignoresSafeArea(.container, edges: [.top, .bottom])
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(store) }
         .sheet(isPresented: $showScripts) { ScriptManagerView().environmentObject(store) }
         .sheet(item: Binding(get: { store.pendingScriptInstall },
@@ -228,7 +230,7 @@ struct ContentView: View {
         .glassCapsule()
         .opacity(0.92)
         .offset(x: barDragX)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         .accessibilityLabel("展开地址栏，当前网站 \(displayHost)")
         .accessibilityAddTraits(.isButton)
         // 点按恢复完整底栏；上滑进标签网格、左右滑切标签（统一跟手手势，见 barDragGesture）
@@ -288,7 +290,7 @@ struct ContentView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
 
@@ -366,7 +368,7 @@ struct ContentView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.primary)
+                .foregroundStyle(disabled ? Color.primary.opacity(0.45) : Color.primary)
                 .frame(width: 50, height: 50)
                 .contentShape(Circle())
         }
@@ -643,6 +645,12 @@ struct StartPageView: View {
         StartBackgrounds.isDark(store.startBackground)
     }
     private var titleColor: Color { darkBackground ? .white : .primary }
+    /// 状态栏高度：齿轮与内容必须在安全区下方（背景图铺满全屏会把 ZStack 撑到物理边缘）
+    private var topSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
+            .first ?? 0
+    }
     private var itemColor: Color { darkBackground ? .white : .primary }
 
     var body: some View {
@@ -664,17 +672,10 @@ struct StartPageView: View {
                                     ($0.title.isEmpty ? host(of: $0.urlString) : $0.title, $0.urlString)
                                 })
                     }
-                    if !store.showStartFavorites && !store.showStartFrequent {
-                        Text("收藏和经常访问已隐藏，点右上角齿轮可恢复")
-                            .font(.subheadline)
-                            .foregroundStyle(darkBackground ? Color.white.opacity(0.85) : Color.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 60)
-                    }
                     Spacer(minLength: 40)
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, 32)
+                .padding(.top, topSafeInset + 32)
                 .padding(.bottom, 76)
             }
             Button { onEdit() } label: {
@@ -687,7 +688,7 @@ struct StartPageView: View {
             }
             .buttonStyle(.plain)
             .padding(.trailing, 16)
-            .padding(.top, 6)
+            .padding(.top, topSafeInset + 8)
             .accessibilityLabel("起始页设置")
         }
     }
@@ -898,6 +899,11 @@ struct TabsGridView: View {
     @State private var query = ""
     @State private var showPrivateAlert = false
     @FocusState private var searchFocused: Bool
+    private var topSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
+            .first ?? 0
+    }
 
     private var filteredTabs: [BrowserTab] {
         guard !query.isEmpty else { return store.tabs }
@@ -945,9 +951,8 @@ struct TabsGridView: View {
             }
         }
         .environment(\.colorScheme, .light)
-        // 底栏悬浮贴最下边（忽略底部安全区，间距只留 10pt，与主界面底栏一致）
+        // 底栏悬浮贴最下边：根视图已忽略安全区，距物理底边 12pt 完整显示
         .overlay(alignment: .bottom) { tabsBottomBar }
-        .ignoresSafeArea(.container, edges: .bottom)
         .alert("无痕浏览", isPresented: $showPrivateAlert) {
             Button("好", role: .cancel) {}
         } message: {
@@ -983,7 +988,7 @@ struct TabsGridView: View {
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, topSafeInset + 12)
         .padding(.bottom, 6)
     }
 
@@ -1041,7 +1046,7 @@ struct TabsGridView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {

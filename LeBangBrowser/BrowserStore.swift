@@ -1283,7 +1283,7 @@ final class BrowserStore: NSObject, ObservableObject {
         guard let w = activeWebView else { sniffStatus = "当前没有网页"; completion(); return }
         // 主框架全量扫描 + 广播给所有 iframe（跨域 iframe 靠各自嗅探器回报）
         w.evaluateJavaScript("window.__lebangCollectVideos && window.__lebangCollectVideos()",
-                             in: nil, in: .page) { [weak self] _, _ in
+                             in: nil, in: .page) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 guard let self else { completion(); return }
                 let n = self.sniffedVideos.count

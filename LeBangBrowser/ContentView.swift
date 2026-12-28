@@ -19,15 +19,14 @@ struct ContentView: View {
     private var compact: Bool { store.barCompact && !editingAddress }
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                ZStack(alignment: .top) {
+        ZStack(alignment: .bottom) {
+            ZStack(alignment: .top) {
                     if isStartPage {
                         StartPageView { url in store.navigate(url) }
                             .environmentObject(store)
                     } else if let tab = store.activeTab {
                         WebViewContainer(tab: tab).id(tab.id)
-                            .ignoresSafeArea(.container, edges: .top)
+                            .ignoresSafeArea(.container, edges: [.top, .bottom])
                     }
                     if store.isLoading && !isStartPage {
                         ProgressView(value: store.progress)
@@ -38,7 +37,10 @@ struct ContentView: View {
                         loadErrorView(err)
                     }
                 }
-                if !store.sniffedVideos.isEmpty && !isStartPage {
+            .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
+            // 底栏悬浮在网页之上（仿 Safari），收缩时网页不重新布局
+            VStack(spacing: 0) {
+                if !store.sniffedVideos.isEmpty && !isStartPage && !compact {
                     HStack {
                         Spacer()
                         Button { store.collectVideos { showVideos = true } } label: {
@@ -56,8 +58,8 @@ struct ContentView: View {
                 }
                 bottomBar
             }
-            .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
-            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.sniffedVideos.count)
+            .animation(.spring(response: 0.38, dampingFraction: 0.86), value: store.sniffedVideos.count)
+            .animation(.spring(response: 0.38, dampingFraction: 0.86), value: compact)
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
             }
@@ -118,7 +120,58 @@ struct ContentView: View {
     }
 
     // MARK: 底部栏（照抄 iOS 26 Safari：左圆形后退 + 中间胶囊地址栏 + 右圆形标签，悬浮毛玻璃）
+    @ViewBuilder
     private var bottomBar: some View {
+        if compact && !isStartPage {
+            compactCapsule
+                .transition(.scale(scale: 0.72, anchor: .bottom).combined(with: .opacity))
+        } else {
+            fullBottomBar
+                .transition(.scale(scale: 0.92, anchor: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// 向下滚动后的小胶囊（仿 Safari）：只显域名，居中悬浮，半透明毛玻璃，点按恢复
+    private var compactCapsule: some View {
+        Button {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { store.expandBar() }
+        } label: {
+            HStack(spacing: 5) {
+                if !isSecure {
+                    Image(systemName: "lock.slash").font(.system(size: 10, weight: .semibold))
+                }
+                Text(displayHost)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+            .frame(maxWidth: 230)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassCapsule()
+        .opacity(0.92)
+        .padding(.bottom, 10)
+        .accessibilityLabel("展开地址栏，当前网站 \(displayHost)")
+        // 小胶囊上左右滑同样切标签（仿 Safari）
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { v in
+                    if v.translation.height < -40,
+                       abs(v.translation.height) > abs(v.translation.width) {
+                        store.captureSnapshot(); showTabs = true
+                    } else if abs(v.translation.width) > 50,
+                              abs(v.translation.width) > abs(v.translation.height) {
+                        store.switchTab(offset: v.translation.width < 0 ? 1 : -1)
+                    }
+                }
+        )
+    }
+
+    private var fullBottomBar: some View {
         HStack(spacing: 10) {
             if !editingAddress {
                 circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
@@ -206,17 +259,16 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 6)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: compact)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: editingAddress)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: editingAddress)
     }
 
-    /// iOS 26 Safari 两侧圆形玻璃按钮（直径 50，收缩时 44）
+    /// iOS 26 Safari 两侧圆形玻璃按钮（直径 50；滚动收缩时整栏换成域名小胶囊）
     private func circleButton(icon: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: compact ? 16 : 18, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.primary)
-                .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
+                .frame(width: 50, height: 50)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -295,9 +347,9 @@ struct ContentView: View {
                     }
                 } label: {
                     Image(systemName: "doc.plaintext")
-                        .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: compact ? 32 : 38, height: compact ? 32 : 38)
+                        .frame(width: 38, height: 38)
                         .background(Color.accentColor, in: Circle())
                 }
 
@@ -309,7 +361,7 @@ struct ContentView: View {
                                 .font(.system(size: 11))
                         }
                         Text(displayHost)
-                            .font(.system(size: compact ? 15 : 17, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -325,7 +377,7 @@ struct ContentView: View {
                         if store.isLoading { store.stopLoading() } else { store.reload() }
                     } label: {
                         Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
-                            .font(.system(size: compact ? 14 : 16, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
                             .frame(width: 32, height: 32)
                             .contentShape(Circle())
@@ -338,7 +390,7 @@ struct ContentView: View {
         }
         .padding(.leading, editingAddress ? 12 : 6)
         .padding(.trailing, 8)
-        .frame(height: compact ? 44 : 50)
+        .frame(height: 50)
         .glassCapsule()
     }
 
@@ -352,6 +404,7 @@ struct ContentView: View {
     }
 
     private func beginEditing() {
+        store.expandBar()
         addressText = isStartPage ? "" : (store.activeTab?.urlString ?? "")
         editingAddress = true
         addressFocused = true
@@ -477,6 +530,7 @@ struct StartPageView: View {
             }
             .padding(.horizontal, 24)
             .padding(.top, 32)
+            .padding(.bottom, 90)
         }
         .background(Color(.systemGroupedBackground))
     }
@@ -536,23 +590,71 @@ struct TabsGridView: View {
                     }
                 }
                 .padding(16)
+                .padding(.bottom, 24)
             }
             .searchable(text: $query, prompt: "搜索标签页")
             .background(Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .bottomBar) {
-                    HStack {
-                        Spacer()
-                        Button { store.newTab(); dismiss() } label: {
-                            Image(systemName: "plus").font(.system(size: 20))
-                        }
-                        Spacer()
-                        Button("完成") { dismiss() }
-                    }
-                }
-            }
+            .safeAreaInset(edge: .bottom) { tabsBottomBar }
         }
+    }
+
+    /// 标签网格底部栏（照抄 Safari）：左 + 圆形钮 / 中间胶囊分段（浏览·n个标签页·未命名）/ 右蓝色勾
+    private var tabsBottomBar: some View {
+        HStack(spacing: 12) {
+            Button { store.newTab(); dismiss() } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 50, height: 50)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassCircle()
+            .accessibilityLabel("新建标签页")
+
+            HStack(spacing: 2) {
+                Button { dismiss() } label: {
+                    Text("浏览")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 40)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Text("\(store.tabs.count)个标签页")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .background(Color(.systemBackground).opacity(0.85), in: Capsule())
+                    .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
+                Text("未命名")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+            }
+            .padding(5)
+            .glassCapsule()
+
+            Button { dismiss() } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 50, height: 50)
+                    .background(Color.accentColor, in: Circle())
+                    .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 2)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("完成")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {

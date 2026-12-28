@@ -21,7 +21,10 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var loadError: String?
     @Published var barCompact = false
     static let startPageURL = "about:home"
+    // 底栏收缩的滚动跟踪：累积同方向位移再判定，逐帧小增量不会漏触发
     private var lastScrollY: CGFloat = 0
+    private var scrollAccum: CGFloat = 0
+    private var scrollAnchorY: CGFloat = 0
     @Published var failedURLString: String?
     @Published var downloads: [DownloadItem] = []
     @Published var adBlockEnabled = UserDefaults.standard.object(forKey: "adBlock") as? Bool ?? true
@@ -67,7 +70,7 @@ final class BrowserStore: NSObject, ObservableObject {
     // MARK: - Tabs
     func newTab(urlString: String = BrowserStore.startPageURL) {
         let t = BrowserTab(urlString: urlString)
-        tabs.append(t); activeTabID = t.id; save()
+        tabs.append(t); activeTabID = t.id; expandBar(); save()
     }
     func closeTab(_ id: UUID) {
         webViews[id]?.stopLoading(); webViews[id] = nil; observations[id] = nil
@@ -78,7 +81,7 @@ final class BrowserStore: NSObject, ObservableObject {
     }
     func selectTab(_ id: UUID) {
         captureSnapshot()
-        activeTabID = id; barCompact = false; refreshNavState()
+        activeTabID = id; expandBar(); refreshNavState()
         touchTab(id)
     }
     /// 地址栏左右滑动切换标签（仿 Safari）
@@ -155,15 +158,20 @@ final class BrowserStore: NSObject, ObservableObject {
         ]
         // 起始页不加载网页，由 SwiftUI StartPageView 显示
         w.scrollView.keyboardDismissMode = .onDrag
+        // 底栏悬浮覆盖网页：给滚动内容留底部内边距，页面尾部不被胶囊挡住
+        w.scrollView.contentInset.bottom = 78
+        w.scrollView.verticalScrollIndicatorInsets.bottom = 78
         observations[tab.id, default: []].append(
             w.scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak w] sv, _ in
+                // 在 KVO 回调里直接读手势状态（主线程），再切回 MainActor 改状态
                 let y = sv.contentOffset.y
+                let topInset = sv.adjustedContentInset.top
+                let dragging = sv.isDragging || sv.isDecelerating
+                let velocityY = sv.panGestureRecognizer.velocity(in: sv).y
                 Task { @MainActor in
                     guard let self, let w, w === self.activeWebView else { return }
-                    // 向下滚缩小地址栏（仿 Safari），回顶部/上滚恢复
-                    if y > 120 && y > self.lastScrollY + 8 { if !self.barCompact { self.barCompact = true } }
-                    else if y < 40 || y < self.lastScrollY - 24 { if self.barCompact { self.barCompact = false } }
-                    self.lastScrollY = y
+                    self.handleScroll(y: y, topInset: topInset,
+                                      dragging: dragging, velocityY: velocityY)
                 }
             })
         if tab.urlString != Self.startPageURL, let url = URL(string: tab.urlString) {
@@ -187,10 +195,61 @@ final class BrowserStore: NSObject, ObservableObject {
     }
     var activeWebView: WKWebView? { activeTabID.flatMap { webViews[$0] } }
 
+    /// 点小胶囊 / 切标签 / 新页面时恢复完整底栏
+    func expandBar() {
+        if barCompact { barCompact = false }
+        scrollAccum = 0
+        if let y = activeWebView?.scrollView.contentOffset.y {
+            lastScrollY = y; scrollAnchorY = y
+        }
+    }
+
+    /// 仿 Safari：向下滚动收成小胶囊，向上滚动/回顶部恢复。
+    /// 旧实现要求单帧位移 >8pt，滚动事件逐帧只有几 pt，永远不触发——
+    /// 这里累积同方向位移（防抖阈值），并结合 pan 速度判断方向。
+    private func handleScroll(y: CGFloat, topInset: CGFloat, dragging: Bool, velocityY: CGFloat) {
+        let topY = -topInset
+        let delta = y - lastScrollY
+        lastScrollY = y
+        // 回到顶部附近：立即恢复完整底栏
+        if y <= topY + 24 {
+            scrollAccum = 0; scrollAnchorY = y
+            if barCompact { barCompact = false }
+            return
+        }
+        // 程序化跳转（锚点/恢复位置/页面重排）的大位移不算用户滚动
+        guard dragging, abs(delta) < 120 else {
+            scrollAccum = 0; scrollAnchorY = y
+            return
+        }
+        // 方向反转就清零重新累积，避免来回抖动误触发
+        if (delta > 0 && scrollAccum < 0) || (delta < 0 && scrollAccum > 0) {
+            scrollAccum = 0; scrollAnchorY = y - delta
+        }
+        scrollAccum += delta
+        if !barCompact {
+            // 向下滚累积 >56pt（且已离开顶部一段距离）→ 收缩；
+            // 快速下甩（pan 速度向上为负）阈值放宽到 32pt，跟手
+            let threshold: CGFloat = velocityY < -700 ? 32 : 56
+            if scrollAccum > threshold && y > topY + 90 {
+                barCompact = true
+                scrollAccum = 0; scrollAnchorY = y
+            }
+        } else {
+            // 向上滚累积 >36pt → 恢复；快速上甩更灵敏
+            let threshold: CGFloat = velocityY > 700 ? -20 : -36
+            if scrollAccum < threshold {
+                barCompact = false
+                scrollAccum = 0; scrollAnchorY = y
+            }
+        }
+    }
+
     func navigate(_ input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let tab = activeTab else { return }
         let w = webView(for: tab)
+        expandBar()
         loadError = nil; failedURLString = nil
         let url: URL?
         if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") {
@@ -596,6 +655,7 @@ extension BrowserStore: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in
             if webView === self.activeWebView {
+                self.expandBar()
                 self.loadError = nil; self.failedURLString = nil
                 self.sniffedVideos = []; self.blobDetected = false; self.sniffStatus = "还没嗅探"
             }

@@ -417,7 +417,9 @@ final class BrowserStore: NSObject, ObservableObject {
         floatingWindows.removeAll { $0.id == id }
     }
     func bringToFront(_ id: UUID) {
-        guard let i = floatingWindows.firstIndex(where: { $0.id == id }) else { return }
+        // 已在最前就不动数组，避免无谓触发 ForEach 重排/重绘
+        guard let i = floatingWindows.firstIndex(where: { $0.id == id }),
+              i != floatingWindows.count - 1 else { return }
         let w = floatingWindows.remove(at: i); floatingWindows.append(w)
     }
 

@@ -28,6 +28,15 @@ struct PlayerLayerView: UIViewRepresentable {
     final class PlayerUIView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            // 不透明黑底：拖动时少一层 alpha 合成
+            isOpaque = true
+            backgroundColor = .black
+            playerLayer.backgroundColor = UIColor.black.cgColor
+            playerLayer.isOpaque = true
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     }
 }
 

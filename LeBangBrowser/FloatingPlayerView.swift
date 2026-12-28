@@ -9,31 +9,86 @@ struct FloatingPlayerView: View {
     @State private var dragOffset: CGSize = .zero
     @State private var resizeDelta: CGSize = .zero
     @State private var showFullscreen = false
+    // 控制栏显隐（每窗独立）：播放中无操作 2 秒自动隐藏，轻点视频切换
+    @State private var showControls = true
+    @State private var hideTask: Task<Void, Never>?
+
+    /// 标题栏原占位高度：视频铺满整窗后并入视频高度，窗口总尺寸不变、显隐不跳动
+    static let titleBarHeight: CGFloat = 38
 
     private var baseWidth: CGFloat { window.isMinimized ? 220 : window.size.width }
+    private var totalHeight: CGFloat {
+        window.isMinimized ? Self.titleBarHeight : window.size.height + Self.titleBarHeight
+    }
     // 拉伸时不改 frame（避免 AVPlayerLayer 每帧重新布局），只做 scaleEffect 变换
     private var resizeScaleX: CGFloat {
         guard !window.isMinimized, baseWidth > 0 else { return 1 }
         return max(140, baseWidth + resizeDelta.width) / baseWidth
     }
     private var resizeScaleY: CGFloat {
-        guard !window.isMinimized, window.size.height > 0 else { return 1 }
-        return max(80, window.size.height + resizeDelta.height) / window.size.height
+        guard !window.isMinimized, totalHeight > 0 else { return 1 }
+        return max(80 + Self.titleBarHeight, totalHeight + resizeDelta.height) / totalHeight
+    }
+
+    // MARK: 控制栏自动隐藏
+    private func scheduleHide() {
+        hideTask?.cancel()
+        guard window.isPlaying, !window.isMinimized else { return }
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            // 暂停/拖进度中不隐藏（拖窗/改尺寸/捏合开始时已取消本任务，结束才重新计时）
+            guard window.isPlaying, !window.isMinimized, !window.isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        }
+    }
+
+    /// 交互开始（拖窗/改尺寸/捏合/拖进度）：显示并取消计时；结束：重新计时 2 秒
+    private func interactionChanged(_ active: Bool) {
+        if active {
+            hideTask?.cancel()
+            if !showControls {
+                withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            }
+        } else {
+            if !showControls { showControls = true }
+            scheduleHide()
+        }
+    }
+
+    /// 轻点视频区：切换显隐；显示后 2 秒无操作再隐藏
+    private func toggleControls() {
+        if showControls {
+            hideTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            scheduleHide()
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Equatable 子视图：拖动状态变化时标题栏/视频区不重绘
-            FloatingTitleBar(window: window, dragOffset: $dragOffset,
-                             showFullscreen: $showFullscreen)
-                .equatable()
+        ZStack(alignment: .top) {
             if !window.isMinimized {
+                // 视频铺满整个小窗；标题栏/进度/工具栏悬浮覆盖，显隐不改变尺寸
                 FloatingVideoArea(window: window, dragOffset: $dragOffset,
-                                  resizeDelta: $resizeDelta, showFullscreen: $showFullscreen)
+                                  resizeDelta: $resizeDelta, showFullscreen: $showFullscreen,
+                                  videoHeight: totalHeight, showControls: showControls,
+                                  onTapVideo: { toggleControls() },
+                                  onInteraction: { interactionChanged($0) })
                     .equatable()
             }
+            // Equatable 子视图：拖动状态变化时标题栏不重绘（显隐变化靠 == 里的 showControls 触发）
+            FloatingTitleBar(window: window, dragOffset: $dragOffset,
+                             showFullscreen: $showFullscreen,
+                             showControls: window.isMinimized || showControls,
+                             onInteraction: { interactionChanged($0) })
+                .equatable()
+                .opacity(window.isMinimized || showControls ? 1 : 0)
+                .allowsHitTesting(window.isMinimized || showControls)
+                .animation(.easeInOut(duration: 0.25), value: showControls)
         }
-        .frame(width: baseWidth)
+        .frame(width: baseWidth, height: totalHeight)
         // 阴影挂在静态背景形状上（简单圆角路径），不再按整窗含视频的 alpha 实时计算
         .background(
             RoundedRectangle(cornerRadius: 14)
@@ -52,6 +107,30 @@ struct FloatingPlayerView: View {
         // position 只放已提交的位置；拖动中只改 offset（纯 transform，不触发布局）
         .position(window.position)
         .offset(dragOffset)
+        .onAppear { scheduleHide() }
+        .onDisappear { hideTask?.cancel() }
+        .onChange(of: window.isPlaying) { _, playing in
+            // 暂停保持显示；恢复播放重新计时
+            if playing { scheduleHide() } else {
+                hideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            }
+        }
+        .onChange(of: window.isMinimized) { _, minimized in
+            if minimized {
+                hideTask?.cancel()
+                showControls = true
+            } else {
+                scheduleHide()
+            }
+        }
+        .onChange(of: showFullscreen) { _, fullscreen in
+            // 从全屏返回小窗：控制栏先显示，2 秒无操作再隐藏
+            if !fullscreen {
+                showControls = true
+                scheduleHide()
+            }
+        }
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(window: window)
         }
@@ -64,9 +143,12 @@ private struct FloatingTitleBar: View, Equatable {
     @ObservedObject var window: FloatingWindow
     @Binding var dragOffset: CGSize
     @Binding var showFullscreen: Bool
+    var showControls: Bool
+    var onInteraction: (Bool) -> Void
 
     static func == (lhs: FloatingTitleBar, rhs: FloatingTitleBar) -> Bool {
-        lhs.window.id == rhs.window.id
+        lhs.window.id == rhs.window.id && lhs.showControls == rhs.showControls
+            && lhs.window.isMinimized == rhs.window.isMinimized
     }
 
     var body: some View {
@@ -79,7 +161,10 @@ private struct FloatingTitleBar: View, Equatable {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .onChanged { dragOffset = $0.translation }
+                    .onChanged { v in
+                        onInteraction(true)
+                        dragOffset = v.translation
+                    }
                     .onEnded { v in
                         // 松手才写回模型位置，并与 offset 清零同帧完成，无跳变
                         withTransaction(Transaction(animation: nil)) {
@@ -88,20 +173,29 @@ private struct FloatingTitleBar: View, Equatable {
                             dragOffset = .zero
                         }
                         store.bringToFront(window.id)
+                        onInteraction(false)
                     }
             )
-            Button { showFullscreen = true } label: {
+            Button { showFullscreen = true; onInteraction(false) } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundStyle(.white)
             }
-            Button { window.isMinimized.toggle() } label: {
+            Button { window.isMinimized.toggle(); onInteraction(false) } label: {
                 Image(systemName: window.isMinimized ? "chevron.up" : "minus").foregroundStyle(.white)
             }
             Button { store.closeFloating(window.id) } label: {
                 Image(systemName: "xmark").foregroundStyle(.white)
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 9)
-        .background(Color.black.opacity(0.85))
+        .padding(.horizontal, 10)
+        .frame(height: FloatingPlayerView.titleBarHeight)
+        // 悬浮覆盖在视频顶部：最小化时实底，正常时上黑下透渐变
+        .background(
+            LinearGradient(
+                colors: window.isMinimized
+                    ? [Color.black.opacity(0.9), Color.black.opacity(0.9)]
+                    : [Color.black.opacity(0.85), Color.black.opacity(0.45), .clear],
+                startPoint: .top, endPoint: .bottom)
+        )
     }
 }
 
@@ -112,6 +206,10 @@ private struct FloatingVideoArea: View, Equatable {
     @Binding var dragOffset: CGSize
     @Binding var resizeDelta: CGSize
     @Binding var showFullscreen: Bool
+    var videoHeight: CGFloat
+    var showControls: Bool
+    var onTapVideo: () -> Void
+    var onInteraction: (Bool) -> Void
     @State private var playerLayer: AVPlayerLayer?
     // 窗内画面缩放（每窗独立，关窗随视图销毁清除；全屏为独立状态互不影响）
     @State private var zoomScale: CGFloat = 1
@@ -125,7 +223,7 @@ private struct FloatingVideoArea: View, Equatable {
     /// 平移钳制：放大后画面边缘不露黑边（按窗口框计算）
     private func clampedPan(_ pan: CGSize, scale: CGFloat) -> CGSize {
         let maxX = max(0, (window.size.width * scale - window.size.width) / 2)
-        let maxY = max(0, (window.size.height * scale - window.size.height) / 2)
+        let maxY = max(0, (videoHeight * scale - videoHeight) / 2)
         return CGSize(width: min(maxX, max(-maxX, pan.width)),
                       height: min(maxY, max(-maxY, pan.height)))
     }
@@ -138,7 +236,8 @@ private struct FloatingVideoArea: View, Equatable {
     }
 
     static func == (lhs: FloatingVideoArea, rhs: FloatingVideoArea) -> Bool {
-        lhs.window.id == rhs.window.id
+        lhs.window.id == rhs.window.id && lhs.showControls == rhs.showControls
+            && lhs.videoHeight == rhs.videoHeight
     }
 
     var body: some View {
@@ -149,28 +248,32 @@ private struct FloatingVideoArea: View, Equatable {
                     if playerLayer !== layer { playerLayer = layer }
                 }
             }
-            .frame(width: window.size.width, height: window.size.height)
+            .frame(width: window.size.width, height: videoHeight)
             .scaleEffect(zoomScale)
             .offset(panOffset)
             .animation(nil, value: zoomScale)
             .animation(nil, value: panOffset)
-            .frame(width: window.size.width, height: window.size.height)
+            .frame(width: window.size.width, height: videoHeight)
             .background(Color.black)
             .clipped()
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { resetZoom() }
-            .onTapGesture { store.bringToFront(window.id) }
+            .onTapGesture {
+                store.bringToFront(window.id)
+                onTapVideo()
+            }
             // 双指捏合：以双指中心为锚点缩放画面 0.85x–5x，松手小于 1x 回弹到 1x
             .simultaneousGesture(
                 MagnifyGesture()
                     .onChanged { v in
+                        if !isPinching { onInteraction(true) }
                         isPinching = true
                         if dragMode == 1 { dragOffset = .zero }
                         if dragMode != 0 { dragMode = 3 }
                         let newScale = min(5, max(0.85, lastZoom * v.magnification))
                         // 锚点相对画面中心；保持锚点下的内容点不动
                         let ax = (v.startAnchor.x - 0.5) * window.size.width
-                        let ay = (v.startAnchor.y - 0.5) * window.size.height
+                        let ay = (v.startAnchor.y - 0.5) * videoHeight
                         let px = (ax - lastPan.width) / lastZoom
                         let py = (ay - lastPan.height) / lastZoom
                         zoomScale = newScale
@@ -180,6 +283,7 @@ private struct FloatingVideoArea: View, Equatable {
                     }
                     .onEnded { _ in
                         isPinching = false
+                        onInteraction(false)
                         if zoomScale < 1 {
                             resetZoom()
                         } else {
@@ -201,6 +305,7 @@ private struct FloatingVideoArea: View, Equatable {
                         if dragMode == 0 {
                             dragMode = zoomScale > 1.01 ? 2 : 1
                             store.bringToFront(window.id)
+                            onInteraction(true)
                         }
                         if dragMode == 1 {
                             dragOffset = v.translation
@@ -221,6 +326,7 @@ private struct FloatingVideoArea: View, Equatable {
                         } else if dragMode == 2 {
                             lastPan = panOffset
                         }
+                        if dragMode == 1 || dragMode == 2 { onInteraction(false) }
                         dragMode = 0
                     }
             )
@@ -230,40 +336,45 @@ private struct FloatingVideoArea: View, Equatable {
                     .font(.caption).foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(10)
-                    .frame(width: window.size.width, height: window.size.height)
+                    .frame(width: window.size.width, height: videoHeight)
                     .background(Color.black.opacity(0.75))
             } else if !window.isReady {
+                // 加载圈随控制栏显隐：隐藏时小窗只剩纯视频画面
                 ProgressView().tint(.white)
-                    .frame(width: window.size.width, height: window.size.height)
+                    .frame(width: window.size.width, height: videoHeight)
+                    .opacity(showControls ? 1 : 0)
+                    .allowsHitTesting(false)
             }
 
             VStack(spacing: 2) {
                 PlaybackProgressBar(window: window,
-                                    showTimes: window.size.width >= 220)
+                                    showTimes: window.size.width >= 220,
+                                    onScrubbingChanged: { onInteraction($0) })
                 HStack(spacing: 14) {
-                Button { window.togglePlay() } label: {
+                Button { window.togglePlay(); onInteraction(false) } label: {
                     Image(systemName: window.isPlaying ? "pause.fill" : "play.fill")
                 }
-                Button { window.toggleMute() } label: {
+                Button { window.toggleMute(); onInteraction(false) } label: {
                     Image(systemName: window.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 }
-                Button { window.cycleRate() } label: {
+                Button { window.cycleRate(); onInteraction(false) } label: {
                     Text(window.rateLabel)
                         .font(.caption.bold())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.white.opacity(0.25), in: Capsule())
                 }
-                Button { window.aspectMode = window.aspectMode.next } label: {
+                Button { window.aspectMode = window.aspectMode.next; onInteraction(false) } label: {
                     Text(window.aspectMode.rawValue)
                         .font(.caption.bold())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color.white.opacity(0.25), in: Capsule())
                 }
-                Button { showFullscreen = true } label: {
+                Button { showFullscreen = true; onInteraction(false) } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                 }
                 Button {
                     if let l = playerLayer { PiPManager.shared.start(layer: l) }
+                    onInteraction(false)
                 } label: { Image(systemName: "pip.enter") }
                 Spacer()
                 // 右下角拖动：自由拉宽高不锁比例；变换中只改 resizeDelta，松手写回 size
@@ -273,7 +384,10 @@ private struct FloatingVideoArea: View, Equatable {
                     .contentShape(Circle())
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { resizeDelta = $0.translation }
+                            .onChanged { v in
+                                onInteraction(true)
+                                resizeDelta = v.translation
+                            }
                             .onEnded { v in
                                 withTransaction(Transaction(animation: nil)) {
                                     window.size.width = max(140, window.size.width + v.translation.width)
@@ -283,6 +397,7 @@ private struct FloatingVideoArea: View, Equatable {
                                 // 窗口尺寸变了，放大状态下重新钳制平移
                                 panOffset = clampedPan(panOffset, scale: zoomScale)
                                 lastPan = panOffset
+                                onInteraction(false)
                             }
                     )
                 }
@@ -291,8 +406,11 @@ private struct FloatingVideoArea: View, Equatable {
             .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 6)
             .frame(width: window.size.width)
             .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+            .opacity(showControls ? 1 : 0)
+            .allowsHitTesting(showControls)
+            .animation(.easeInOut(duration: 0.25), value: showControls)
         }
-        .frame(width: window.size.width, height: window.size.height)
+        .frame(width: window.size.width, height: videoHeight)
     }
 }
 
@@ -300,6 +418,7 @@ private struct FloatingVideoArea: View, Equatable {
 private struct PlaybackProgressBar: View {
     @ObservedObject var window: FloatingWindow
     var showTimes: Bool = true
+    var onScrubbingChanged: ((Bool) -> Void)? = nil
     @State private var scrubFraction: Double? = nil
     @State private var livePulse = false
 
@@ -360,6 +479,7 @@ private struct PlaybackProgressBar: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { v in
                             guard !window.isLive, duration > 0 else { return }
+                            if scrubFraction == nil { onScrubbingChanged?(true) }
                             window.isScrubbing = true
                             scrubFraction = min(1, max(0, v.location.x / w))
                         }
@@ -371,6 +491,7 @@ private struct PlaybackProgressBar: View {
                             scrubFraction = nil
                             window.isScrubbing = false
                             window.seek(to: f * duration)
+                            onScrubbingChanged?(false)
                         }
                 )
             }
@@ -425,7 +546,41 @@ struct FullscreenPlayerView: View {
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
     @State private var showControls = true
+    @State private var hideTask: Task<Void, Never>?
     @State private var playerLayer: AVPlayerLayer?
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        guard window.isPlaying else { return }
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            guard window.isPlaying, !window.isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        }
+    }
+
+    private func interactionChanged(_ active: Bool) {
+        if active {
+            hideTask?.cancel()
+            if !showControls {
+                withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            }
+        } else {
+            if !showControls { showControls = true }
+            scheduleHide()
+        }
+    }
+
+    private func toggleControls() {
+        if showControls {
+            hideTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            scheduleHide()
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -442,23 +597,34 @@ struct FullscreenPlayerView: View {
                     .clipped()
                     .gesture(
                         MagnificationGesture()
-                            .onChanged { scale = min(6, max(0.5, lastScale * $0)) }
-                            .onEnded { _ in lastScale = scale }
+                            .onChanged { v in
+                                interactionChanged(true)
+                                scale = min(6, max(0.5, lastScale * v))
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                                interactionChanged(false)
+                            }
                     )
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 5)
                             .onChanged { v in
+                                interactionChanged(true)
                                 offset = CGSize(width: lastOffset.width + v.translation.width,
                                                 height: lastOffset.height + v.translation.height)
                             }
-                            .onEnded { _ in lastOffset = offset }
+                            .onEnded { _ in
+                                lastOffset = offset
+                                interactionChanged(false)
+                            }
                     )
                     .onTapGesture(count: 2) {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             scale = 1; lastScale = 1; offset = .zero; lastOffset = .zero
                         }
+                        interactionChanged(false)
                     }
-                    .onTapGesture { withAnimation { showControls.toggle() } }
+                    .onTapGesture { toggleControls() }
             }
             .ignoresSafeArea()
 
@@ -470,12 +636,21 @@ struct FullscreenPlayerView: View {
             }
 
             if showControls {
-                FullscreenControls(window: window, playerLayer: playerLayer) { dismiss() }
+                FullscreenControls(window: window, playerLayer: playerLayer,
+                                   onInteraction: { interactionChanged($0) }) { dismiss() }
                     .equatable()
                     .transition(.opacity)
             }
         }
         .statusBarHidden(true)
+        .onAppear { scheduleHide() }
+        .onDisappear { hideTask?.cancel() }
+        .onChange(of: window.isPlaying) { _, playing in
+            if playing { scheduleHide() } else {
+                hideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+            }
+        }
     }
 }
 
@@ -500,6 +675,7 @@ private struct FullscreenPlayerSurface: View, Equatable {
 private struct FullscreenControls: View, Equatable {
     @ObservedObject var window: FloatingWindow
     var playerLayer: AVPlayerLayer?
+    var onInteraction: (Bool) -> Void
     var onDismiss: () -> Void
 
     static func == (lhs: FullscreenControls, rhs: FullscreenControls) -> Bool {
@@ -519,30 +695,32 @@ private struct FullscreenControls: View, Equatable {
                 }
             }
             Spacer()
-            PlaybackProgressBar(window: window, showTimes: true)
+            PlaybackProgressBar(window: window, showTimes: true,
+                                onScrubbingChanged: { onInteraction($0) })
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
             HStack(spacing: 22) {
-                Button { window.togglePlay() } label: {
+                Button { window.togglePlay(); onInteraction(false) } label: {
                     Image(systemName: window.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title2)
                 }
-                Button { window.toggleMute() } label: {
+                Button { window.toggleMute(); onInteraction(false) } label: {
                     Image(systemName: window.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.title3)
                 }
-                Button { window.cycleRate() } label: {
+                Button { window.cycleRate(); onInteraction(false) } label: {
                     Text(window.rateLabel).font(.subheadline.bold())
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Color.white.opacity(0.25), in: Capsule())
                 }
-                Button { window.aspectMode = window.aspectMode.next } label: {
+                Button { window.aspectMode = window.aspectMode.next; onInteraction(false) } label: {
                     Text(window.aspectMode.rawValue).font(.subheadline.bold())
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Color.white.opacity(0.25), in: Capsule())
                 }
                 Button {
                     if let l = playerLayer { PiPManager.shared.start(layer: l) }
+                    onInteraction(false)
                 } label: { Image(systemName: "pip.enter").font(.title3) }
             }
             .foregroundStyle(.white)

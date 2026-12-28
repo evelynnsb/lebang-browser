@@ -570,199 +570,199 @@ final class BrowserStore: NSObject, ObservableObject {
     }
 
     static let gmShim = #"""
-(function(){
-  if (window.__lebangGM) return;
-  var seq = 0;
-  var callbacks = {};
-  var menuCallbacks = {};
-  function post(msg){ try{ window.webkit.messageHandlers.lebang.postMessage(msg); }catch(e){} }
-  function nextId(p){ return p + '_' + (++seq) + '_' + Date.now(); }
-  window.__lebangGMCallback = function(id, payload){
-    var cb = callbacks[id]; if (!cb) return; delete callbacks[id]; cb(payload);
-  };
-  window.__lebangRunMenuCommand = function(id){
-    var fn = menuCallbacks[id]; if (fn) { try{ fn(); }catch(e){ console.log(e); } }
-  };
-  function b64ToBuffer(b64){
-    var bin = atob(b64 || ''); var bytes = new Uint8Array(bin.length);
-    for (var i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
-    return bytes.buffer;
-  }
-  function make(scriptId, info, initialValues){
-    info = info || {};
-    var values = initialValues || {};
-    var api = {};
-    api.GM_info = {
-      script: {
-        name: info.name || 'LeBangBrowser', version: info.version || '1.0',
-        description: info.description || '', author: info.author || '',
-        namespace: info.namespace || '', matches: info.matches || [],
-        includes: info.includes || info.matches || [],
-        excludes: info.excludes || [], grant: info.grant || [],
-        'run-at': info.runAt || 'document-end'
-      },
-      scriptHandler: 'LeBangBrowser', version: '1.0',
-      platform: { browserName: 'LeBangBrowser', os: 'ios' }
-    };
-    api.GM_addStyle = function(css){
-      var s = document.createElement('style'); s.textContent = css;
-      (document.head || document.documentElement).appendChild(s); return s;
-    };
-    api.GM_setValue = function(k, v){
-      if (v === undefined) { delete values[k]; }
-      else { try{ values[k] = JSON.parse(JSON.stringify(v)); }catch(e){ values[k] = v; } }
-      post({type:'gm_set', script:scriptId, key:String(k), value:(v===undefined?null:values[k])});
-    };
-    api.GM_getValue = function(k, d){
-      return Object.prototype.hasOwnProperty.call(values, k) ? values[k] : d;
-    };
-    api.GM_deleteValue = function(k){
-      delete values[k];
-      post({type:'gm_delete', script:scriptId, key:String(k)});
-    };
-    api.GM_listValues = function(){ return Object.keys(values); };
-    api.GM_log = function(){ console.log.apply(console, arguments); };
-    api.GM_openInTab = function(url, opts){
-      post({type:'gm_open_tab', url:String(url)});
-      return { close: function(){}, closed: false };
-    };
-    api.GM_setClipboard = function(text){
-      try{ navigator.clipboard.writeText(String(text)); }catch(e){
-        var ta = document.createElement('textarea'); ta.value = String(text);
-        document.body.appendChild(ta); ta.select();
-        try{ document.execCommand('copy'); }catch(e2){} ta.remove();
-      }
-    };
-    api.GM_notification = function(a, b, c, d){
-      var title = '乐邦浏览器', text = '', onclick = null;
-      if (a && typeof a === 'object') {
-        title = a.title || title; text = a.text || '';
-        onclick = a.onclick || a.ondone || null;
-      } else {
-        text = a || ''; if (typeof b === 'string') title = b;
-        onclick = (typeof b === 'function') ? b : (typeof d === 'function' ? d : null);
-      }
-      post({type:'gm_notification', title:String(title), text:String(text)});
-    };
-    api.GM_registerMenuCommand = function(name, fn){
-      var id = nextId('menu');
-      menuCallbacks[id] = fn;
-      post({type:'gm_menu', id:id, title:String(name), scriptName:api.GM_info.script.name});
-      return id;
-    };
-    api.GM_unregisterMenuCommand = function(id){
-      delete menuCallbacks[id];
-      post({type:'gm_menu_remove', id:String(id)});
-    };
-    api.GM_download = function(a, b){
-      var url = (a && typeof a === 'object') ? a.url : a;
-      var name = (a && typeof a === 'object') ? a.name : b;
-      post({type:'gm_download', url:String(url), name:name ? String(name) : null});
-    };
-    api.GM_xmlhttpRequest = function(details){
-      details = details || {};
-      var id = nextId('xhr');
-      var data = null;
-      if (details.data != null) {
-        if (typeof details.data === 'string') data = details.data;
-        else if (typeof URLSearchParams !== 'undefined' && details.data instanceof URLSearchParams) data = details.data.toString();
-        else if (typeof FormData !== 'undefined' && details.data instanceof FormData) {
-          var parts = [];
-          details.data.forEach(function(v, k){
-            if (typeof v === 'string') parts.push(encodeURIComponent(k)+'='+encodeURIComponent(v));
-          });
-          data = parts.join('&');
-        } else { try{ data = String(details.data); }catch(e){} }
-      }
-      callbacks[id] = function(p){
-        p = p || {};
-        var resp = {
-          readyState: 4, status: p.status || 0, statusText: p.statusText || '',
-          responseText: p.responseText || '', responseHeaders: p.responseHeaders || '',
-          finalUrl: p.finalUrl || details.url, context: details.context
-        };
-        resp.response = resp.responseText;
-        if (details.responseType === 'json') {
-          try{ resp.response = JSON.parse(resp.responseText); }catch(e){ resp.response = null; }
-        } else if (details.responseType === 'arraybuffer') {
-          resp.response = b64ToBuffer(p.responseBase64);
-        } else if (details.responseType === 'blob') {
-          resp.response = new Blob([b64ToBuffer(p.responseBase64)]);
-        } else if (details.responseType === 'document') {
-          try{ resp.response = new DOMParser().parseFromString(resp.responseText, 'text/html'); }catch(e){}
-        }
-        try{ if (details.onreadystatechange) details.onreadystatechange(resp); }catch(e){}
-        if (p.error) {
-          var isTimeout = (p.errorCode === -1001);
-          try{
-            if (isTimeout && details.ontimeout) details.ontimeout(resp);
-            else if (details.onerror) details.onerror(resp);
-          }catch(e){}
-        } else {
-          try{ if (details.onload) details.onload(resp); }catch(e){}
-          try{ if (details.onloadend) details.onloadend(resp); }catch(e){}
-        }
+    (function(){
+      if (window.__lebangGM) return;
+      var seq = 0;
+      var callbacks = {};
+      var menuCallbacks = {};
+      function post(msg){ try{ window.webkit.messageHandlers.lebang.postMessage(msg); }catch(e){} }
+      function nextId(p){ return p + '_' + (++seq) + '_' + Date.now(); }
+      window.__lebangGMCallback = function(id, payload){
+        var cb = callbacks[id]; if (!cb) return; delete callbacks[id]; cb(payload);
       };
-      post({type:'gm_xhr', id:id, method:details.method || 'GET',
-            url:String(details.url || ''), headers:details.headers || {},
-            data:data, timeout:details.timeout || 0,
-            responseType:details.responseType || ''});
-      return { abort: function(){
-        delete callbacks[id];
-        post({type:'gm_xhr_abort', id:id});
-        try{ if (details.onabort) details.onabort({readyState:4, status:0}); }catch(e){}
-      }};
-    };
-    api.GM = {
-      info: api.GM_info,
-      addStyle: api.GM_addStyle,
-      setValue: function(k,v){ api.GM_setValue(k,v); return Promise.resolve(); },
-      getValue: function(k,d){ return Promise.resolve(api.GM_getValue(k,d)); },
-      deleteValue: function(k){ api.GM_deleteValue(k); return Promise.resolve(); },
-      listValues: function(){ return Promise.resolve(api.GM_listValues()); },
-      log: api.GM_log,
-      xmlHttpRequest: api.GM_xmlhttpRequest,
-      notification: api.GM_notification,
-      registerMenuCommand: api.GM_registerMenuCommand,
-      unregisterMenuCommand: api.GM_unregisterMenuCommand,
-      openInTab: api.GM_openInTab,
-      setClipboard: api.GM_setClipboard,
-      download: api.GM_download
-    };
-    return api;
-  }
-  window.__lebangGM = { make: make };
-  // 全局默认 GM（页面脚本/GreasyFork 探测用）
-  var def = make('__global', {name:'LeBangBrowser', version:'1.0'}, {});
-  window.GM_info = def.GM_info;
-  window.GM_addStyle = def.GM_addStyle;
-  window.GM_setValue = def.GM_setValue;
-  window.GM_getValue = def.GM_getValue;
-  window.GM_deleteValue = def.GM_deleteValue;
-  window.GM_listValues = def.GM_listValues;
-  window.GM_log = def.GM_log;
-  window.GM_xmlhttpRequest = def.GM_xmlhttpRequest;
-  window.GM_notification = def.GM_notification;
-  window.GM_registerMenuCommand = def.GM_registerMenuCommand;
-  window.GM_unregisterMenuCommand = def.GM_unregisterMenuCommand;
-  window.GM_openInTab = def.GM_openInTab;
-  window.GM_setClipboard = def.GM_setClipboard;
-  window.GM_download = def.GM_download;
-  window.GM = def.GM;
-  window.unsafeWindow = window;
-  // 让 GreasyFork 等站点识别已装脚本管理器，不再弹「如何安装」引导
-  try{
-    var ext = {};
-    try{ ext = window.external || {}; }catch(e){}
-    ext.Tampermonkey = { version: '5.0', isInstalled: true };
-    ext.Violentmonkey = { version: '2.0', isInstalled: true };
-    try{ window.external = ext; }catch(e){
-      try{ Object.defineProperty(window, 'external', {value: ext, configurable: true}); }catch(e2){}
-    }
-  }catch(e){}
-  try{ window.tampermonkey = { version: '5.0' }; }catch(e){}
-  try{ document.documentElement.setAttribute('data-userscript-manager', 'LeBangBrowser'); }catch(e){}
-})();
+      window.__lebangRunMenuCommand = function(id){
+        var fn = menuCallbacks[id]; if (fn) { try{ fn(); }catch(e){ console.log(e); } }
+      };
+      function b64ToBuffer(b64){
+        var bin = atob(b64 || ''); var bytes = new Uint8Array(bin.length);
+        for (var i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+        return bytes.buffer;
+      }
+      function make(scriptId, info, initialValues){
+        info = info || {};
+        var values = initialValues || {};
+        var api = {};
+        api.GM_info = {
+          script: {
+            name: info.name || 'LeBangBrowser', version: info.version || '1.0',
+            description: info.description || '', author: info.author || '',
+            namespace: info.namespace || '', matches: info.matches || [],
+            includes: info.includes || info.matches || [],
+            excludes: info.excludes || [], grant: info.grant || [],
+            'run-at': info.runAt || 'document-end'
+          },
+          scriptHandler: 'LeBangBrowser', version: '1.0',
+          platform: { browserName: 'LeBangBrowser', os: 'ios' }
+        };
+        api.GM_addStyle = function(css){
+          var s = document.createElement('style'); s.textContent = css;
+          (document.head || document.documentElement).appendChild(s); return s;
+        };
+        api.GM_setValue = function(k, v){
+          if (v === undefined) { delete values[k]; }
+          else { try{ values[k] = JSON.parse(JSON.stringify(v)); }catch(e){ values[k] = v; } }
+          post({type:'gm_set', script:scriptId, key:String(k), value:(v===undefined?null:values[k])});
+        };
+        api.GM_getValue = function(k, d){
+          return Object.prototype.hasOwnProperty.call(values, k) ? values[k] : d;
+        };
+        api.GM_deleteValue = function(k){
+          delete values[k];
+          post({type:'gm_delete', script:scriptId, key:String(k)});
+        };
+        api.GM_listValues = function(){ return Object.keys(values); };
+        api.GM_log = function(){ console.log.apply(console, arguments); };
+        api.GM_openInTab = function(url, opts){
+          post({type:'gm_open_tab', url:String(url)});
+          return { close: function(){}, closed: false };
+        };
+        api.GM_setClipboard = function(text){
+          try{ navigator.clipboard.writeText(String(text)); }catch(e){
+            var ta = document.createElement('textarea'); ta.value = String(text);
+            document.body.appendChild(ta); ta.select();
+            try{ document.execCommand('copy'); }catch(e2){} ta.remove();
+          }
+        };
+        api.GM_notification = function(a, b, c, d){
+          var title = '乐邦浏览器', text = '', onclick = null;
+          if (a && typeof a === 'object') {
+            title = a.title || title; text = a.text || '';
+            onclick = a.onclick || a.ondone || null;
+          } else {
+            text = a || ''; if (typeof b === 'string') title = b;
+            onclick = (typeof b === 'function') ? b : (typeof d === 'function' ? d : null);
+          }
+          post({type:'gm_notification', title:String(title), text:String(text)});
+        };
+        api.GM_registerMenuCommand = function(name, fn){
+          var id = nextId('menu');
+          menuCallbacks[id] = fn;
+          post({type:'gm_menu', id:id, title:String(name), scriptName:api.GM_info.script.name});
+          return id;
+        };
+        api.GM_unregisterMenuCommand = function(id){
+          delete menuCallbacks[id];
+          post({type:'gm_menu_remove', id:String(id)});
+        };
+        api.GM_download = function(a, b){
+          var url = (a && typeof a === 'object') ? a.url : a;
+          var name = (a && typeof a === 'object') ? a.name : b;
+          post({type:'gm_download', url:String(url), name:name ? String(name) : null});
+        };
+        api.GM_xmlhttpRequest = function(details){
+          details = details || {};
+          var id = nextId('xhr');
+          var data = null;
+          if (details.data != null) {
+            if (typeof details.data === 'string') data = details.data;
+            else if (typeof URLSearchParams !== 'undefined' && details.data instanceof URLSearchParams) data = details.data.toString();
+            else if (typeof FormData !== 'undefined' && details.data instanceof FormData) {
+              var parts = [];
+              details.data.forEach(function(v, k){
+                if (typeof v === 'string') parts.push(encodeURIComponent(k)+'='+encodeURIComponent(v));
+              });
+              data = parts.join('&');
+            } else { try{ data = String(details.data); }catch(e){} }
+          }
+          callbacks[id] = function(p){
+            p = p || {};
+            var resp = {
+              readyState: 4, status: p.status || 0, statusText: p.statusText || '',
+              responseText: p.responseText || '', responseHeaders: p.responseHeaders || '',
+              finalUrl: p.finalUrl || details.url, context: details.context
+            };
+            resp.response = resp.responseText;
+            if (details.responseType === 'json') {
+              try{ resp.response = JSON.parse(resp.responseText); }catch(e){ resp.response = null; }
+            } else if (details.responseType === 'arraybuffer') {
+              resp.response = b64ToBuffer(p.responseBase64);
+            } else if (details.responseType === 'blob') {
+              resp.response = new Blob([b64ToBuffer(p.responseBase64)]);
+            } else if (details.responseType === 'document') {
+              try{ resp.response = new DOMParser().parseFromString(resp.responseText, 'text/html'); }catch(e){}
+            }
+            try{ if (details.onreadystatechange) details.onreadystatechange(resp); }catch(e){}
+            if (p.error) {
+              var isTimeout = (p.errorCode === -1001);
+              try{
+                if (isTimeout && details.ontimeout) details.ontimeout(resp);
+                else if (details.onerror) details.onerror(resp);
+              }catch(e){}
+            } else {
+              try{ if (details.onload) details.onload(resp); }catch(e){}
+              try{ if (details.onloadend) details.onloadend(resp); }catch(e){}
+            }
+          };
+          post({type:'gm_xhr', id:id, method:details.method || 'GET',
+                url:String(details.url || ''), headers:details.headers || {},
+                data:data, timeout:details.timeout || 0,
+                responseType:details.responseType || ''});
+          return { abort: function(){
+            delete callbacks[id];
+            post({type:'gm_xhr_abort', id:id});
+            try{ if (details.onabort) details.onabort({readyState:4, status:0}); }catch(e){}
+          }};
+        };
+        api.GM = {
+          info: api.GM_info,
+          addStyle: api.GM_addStyle,
+          setValue: function(k,v){ api.GM_setValue(k,v); return Promise.resolve(); },
+          getValue: function(k,d){ return Promise.resolve(api.GM_getValue(k,d)); },
+          deleteValue: function(k){ api.GM_deleteValue(k); return Promise.resolve(); },
+          listValues: function(){ return Promise.resolve(api.GM_listValues()); },
+          log: api.GM_log,
+          xmlHttpRequest: api.GM_xmlhttpRequest,
+          notification: api.GM_notification,
+          registerMenuCommand: api.GM_registerMenuCommand,
+          unregisterMenuCommand: api.GM_unregisterMenuCommand,
+          openInTab: api.GM_openInTab,
+          setClipboard: api.GM_setClipboard,
+          download: api.GM_download
+        };
+        return api;
+      }
+      window.__lebangGM = { make: make };
+      // 全局默认 GM（页面脚本/GreasyFork 探测用）
+      var def = make('__global', {name:'LeBangBrowser', version:'1.0'}, {});
+      window.GM_info = def.GM_info;
+      window.GM_addStyle = def.GM_addStyle;
+      window.GM_setValue = def.GM_setValue;
+      window.GM_getValue = def.GM_getValue;
+      window.GM_deleteValue = def.GM_deleteValue;
+      window.GM_listValues = def.GM_listValues;
+      window.GM_log = def.GM_log;
+      window.GM_xmlhttpRequest = def.GM_xmlhttpRequest;
+      window.GM_notification = def.GM_notification;
+      window.GM_registerMenuCommand = def.GM_registerMenuCommand;
+      window.GM_unregisterMenuCommand = def.GM_unregisterMenuCommand;
+      window.GM_openInTab = def.GM_openInTab;
+      window.GM_setClipboard = def.GM_setClipboard;
+      window.GM_download = def.GM_download;
+      window.GM = def.GM;
+      window.unsafeWindow = window;
+      // 让 GreasyFork 等站点识别已装脚本管理器，不再弹「如何安装」引导
+      try{
+        var ext = {};
+        try{ ext = window.external || {}; }catch(e){}
+        ext.Tampermonkey = { version: '5.0', isInstalled: true };
+        ext.Violentmonkey = { version: '2.0', isInstalled: true };
+        try{ window.external = ext; }catch(e){
+          try{ Object.defineProperty(window, 'external', {value: ext, configurable: true}); }catch(e2){}
+        }
+      }catch(e){}
+      try{ window.tampermonkey = { version: '5.0' }; }catch(e){}
+      try{ document.documentElement.setAttribute('data-userscript-manager', 'LeBangBrowser'); }catch(e){}
+    })();
     """#
 
     /// MSE/blob 直播（如 JRKAN）的 video.src 是 blob:，拿不到直链；

@@ -371,7 +371,7 @@ final class BrowserStore: NSObject, ObservableObject {
     // MARK: - 油猴脚本自动安装（.user.js 拦截）
     /// GreasyFork「安装此脚本」等链接最终指向 .user.js 源码，
     /// 普通浏览器只会把代码显示出来，这里拦截下来走安装确认。
-    static func isUserScriptURL(_ url: URL) -> Bool {
+    nonisolated static func isUserScriptURL(_ url: URL) -> Bool {
         let path = url.path.lowercased()
         if path.hasSuffix(".user.js") { return true }
         let host = (url.host ?? "").lowercased()

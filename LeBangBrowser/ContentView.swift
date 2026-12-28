@@ -12,7 +12,12 @@ struct ContentView: View {
     @State private var showShare = false
     @State private var showVideos = false
     @State private var showDownloads = false
-    @State private var capsuleDragX: CGFloat = 0
+    @State private var barDragX: CGFloat = 0
+    @State private var barDragY: CGFloat = 0
+    // 0 未判定 / 1 横向切标签 / 2 纵向上滑进标签网格（方向锁定，防误触）
+    @State private var barDragAxis = 0
+    /// 上滑进度 0~1：页面随手指缩小上移，松手回弹或进网格
+    private var tabDragProgress: CGFloat { min(1, max(0, -barDragY / 72)) }
     @FocusState private var addressFocused: Bool
 
     private var isStartPage: Bool { store.activeTab?.urlString == BrowserStore.startPageURL }
@@ -38,6 +43,9 @@ struct ContentView: View {
                     }
                 }
             .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
+            .scaleEffect(1 - 0.07 * tabDragProgress)
+            .offset(x: barDragX * 0.22, y: -16 * tabDragProgress)
+            .opacity(1 - 0.12 * tabDragProgress)
             // 底栏悬浮在网页之上（仿 Safari），收缩时网页不重新布局
             VStack(spacing: 0) {
                 if !store.sniffedVideos.isEmpty && !isStartPage && !compact {
@@ -58,15 +66,22 @@ struct ContentView: View {
                 }
                 bottomBar
             }
-            .animation(.spring(response: 0.38, dampingFraction: 0.86), value: store.sniffedVideos.count)
-            .animation(.spring(response: 0.38, dampingFraction: 0.86), value: compact)
+            .offset(y: barDragY)
+            .scaleEffect(1 + 0.03 * tabDragProgress, anchor: .bottom)
+            // 贴到屏幕最下边：忽略底部安全区（原来被 home indicator 安全区顶起约 34pt，显得靠上），
+            // 只靠各栏自己的 padding.bottom 10 留小间距，贴近原生 Safari
+            .ignoresSafeArea(.container, edges: .bottom)
+            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
+            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
             }
-        }
-        .sheet(isPresented: $showTabs) {
-            TabsGridView().environmentObject(store)
-                .presentationDetents([.large])
+            if showTabs {
+                TabsGridView(onClose: { closeTabs() }).environmentObject(store)
+                    .transition(.scale(scale: 0.84, anchor: .bottom)
+                        .combined(with: .opacity))
+                    .zIndex(200)
+            }
         }
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(store) }
         .sheet(isPresented: $showScripts) { ScriptManagerView().environmentObject(store) }
@@ -96,7 +111,7 @@ struct ContentView: View {
         .simultaneousGesture(
             MagnificationGesture()
                 .onEnded { scale in
-                    if scale < 0.65 { store.captureSnapshot(); showTabs = true }
+                    if scale < 0.65 { openTabs() }
                 }
         )
     }
@@ -143,42 +158,31 @@ struct ContentView: View {
 
     /// 向下滚动后的小胶囊（仿 Safari）：只显域名，居中悬浮，半透明毛玻璃，点按恢复
     private var compactCapsule: some View {
-        Button {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { store.expandBar() }
-        } label: {
-            HStack(spacing: 5) {
-                if !isSecure {
-                    Image(systemName: "lock.slash").font(.system(size: 10, weight: .semibold))
-                }
-                Text(displayHost)
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        HStack(spacing: 5) {
+            if !isSecure {
+                Image(systemName: "lock.slash").font(.system(size: 10, weight: .semibold))
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 16)
-            .frame(height: 36)
-            .frame(maxWidth: 230)
-            .contentShape(Capsule())
+            Text(displayHost)
+                .font(.system(size: 14, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
-        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 16)
+        .frame(height: 36)
+        .frame(maxWidth: 230)
+        .contentShape(Capsule())
         .glassCapsule()
         .opacity(0.92)
+        .offset(x: barDragX)
         .padding(.bottom, 10)
         .accessibilityLabel("展开地址栏，当前网站 \(displayHost)")
-        // 小胶囊上左右滑同样切标签（仿 Safari）
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { v in
-                    if v.translation.height < -40,
-                       abs(v.translation.height) > abs(v.translation.width) {
-                        store.captureSnapshot(); showTabs = true
-                    } else if abs(v.translation.width) > 50,
-                              abs(v.translation.width) > abs(v.translation.height) {
-                        store.switchTab(offset: v.translation.width < 0 ? 1 : -1)
-                    }
-                }
-        )
+        .accessibilityAddTraits(.isButton)
+        // 点按恢复完整底栏；上滑进标签网格、左右滑切标签（统一跟手手势，见 barDragGesture）
+        .onTapGesture {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { store.expandBar() }
+        }
+        .simultaneousGesture(barDragGesture)
     }
 
     private var fullBottomBar: some View {
@@ -200,26 +204,9 @@ struct ContentView: View {
                 }
             }
             addressCapsule
-                .offset(x: capsuleDragX)
-                // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 24)
-                        .onChanged { v in
-                            if abs(v.translation.width) > abs(v.translation.height) {
-                                capsuleDragX = v.translation.width * 0.35
-                            }
-                        }
-                        .onEnded { v in
-                            capsuleDragX = 0
-                            if v.translation.height < -50,
-                               abs(v.translation.height) > abs(v.translation.width) {
-                                store.captureSnapshot(); showTabs = true
-                            } else if abs(v.translation.width) > 60,
-                                      abs(v.translation.width) > abs(v.translation.height) {
-                                store.switchTab(offset: v.translation.width < 0 ? 1 : -1)
-                            }
-                        }
-                )
+                .offset(x: barDragX)
+                // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格（跟手+方向锁定）
+                .simultaneousGesture(barDragGesture)
                 .contextMenu {
                     if !isStartPage {
                         Button { UIPasteboard.general.string = store.activeTab?.urlString } label: {
@@ -251,7 +238,7 @@ struct ContentView: View {
                     .fixedSize()
             } else {
                 circleButton(icon: "square.on.square", disabled: false) {
-                    store.captureSnapshot(); showTabs = true
+                    openTabs()
                 }
                 .contextMenu {
                     Button { store.newTab() } label: {
@@ -267,9 +254,75 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: editingAddress)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
+    }
+
+    // MARK: 底栏跟手手势（上滑进标签网格 / 左右滑切标签）
+    // minimumDistance 8 响应跟手；先方向锁定（纵向明显大于横向才判上滑，反之判横滑），
+    // 判定前不位移、不吞点按（点按编辑/长按菜单/菜单按钮照常）；
+    // 上滑位移 0.72 跟手、封顶 84pt，页面同步缩小上移；横滑 0.38 阻尼封顶 76pt。
+    // 松手判定：上滑 >48pt 或快速上甩（预测位移 <-120 且实移 >22）进网格；
+    // 横滑 >56pt 或快速横甩（预测 >130 且实移 >28）切标签；其余 spring 回弹。
+    private var barDragGesture: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { v in
+                guard !editingAddress else { return }
+                let w = v.translation.width, h = v.translation.height
+                if barDragAxis == 0 {
+                    guard max(abs(w), abs(h)) > 10 else { return }
+                    if abs(h) > abs(w) * 1.25 { barDragAxis = 2 }
+                    else if abs(w) > abs(h) * 1.25 { barDragAxis = 1 }
+                    else { return }
+                }
+                if barDragAxis == 2 {
+                    barDragY = max(-84, min(0, h * 0.72))
+                    barDragX = 0
+                } else {
+                    barDragX = max(-76, min(76, w * 0.38))
+                    barDragY = 0
+                }
+            }
+            .onEnded { v in
+                let axis = barDragAxis
+                barDragAxis = 0
+                guard !editingAddress else { resetBarDrag(); return }
+                let w = v.translation.width, h = v.translation.height
+                let pw = v.predictedEndTranslation.width
+                let ph = v.predictedEndTranslation.height
+                if axis == 2, h < -48 || (h < -22 && ph < -120) {
+                    resetBarDrag()
+                    openTabs()
+                } else if axis == 1,
+                          abs(w) > 56 || (abs(w) > 28 && abs(pw) > 130) {
+                    resetBarDrag()
+                    store.switchTab(offset: w < 0 ? 1 : -1)
+                } else {
+                    resetBarDrag()
+                }
+            }
+    }
+
+    private func resetBarDrag() {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            barDragX = 0
+            barDragY = 0
+        }
+    }
+
+    /// 打开标签网格：快照异步生成（takeSnapshot 本身异步，不挡动画），
+    /// 网格以 spring 从底部缩放展开，近似 Safari 当前页缩成卡片的效果
+    private func openTabs() {
+        store.captureSnapshot()
+        withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
+            showTabs = true
+        }
+    }
+    private func closeTabs() {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            showTabs = false
+        }
     }
 
     /// iOS 26 Safari 两侧圆形玻璃按钮（直径 50；滚动收缩时整栏换成域名小胶囊）
@@ -430,15 +483,19 @@ struct ContentView: View {
     private func beginEditing() {
         store.expandBar()
         addressText = isStartPage ? "" : (store.activeTab?.urlString ?? "")
-        editingAddress = true
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+            editingAddress = true
+        }
         addressFocused = true
         // 全选已有网址，和 Safari 一样直接打字覆盖
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             UIApplication.shared.sendAction(#selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
         }
     }
     private func endEditing() {
-        editingAddress = false
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+            editingAddress = false
+        }
         addressFocused = false
     }
     private func submitAddress() {
@@ -554,7 +611,7 @@ struct StartPageView: View {
             }
             .padding(.horizontal, 24)
             .padding(.top, 32)
-            .padding(.bottom, 90)
+            .padding(.bottom, 76)
         }
         .background(Color(.systemGroupedBackground))
     }
@@ -594,6 +651,11 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct TabsGridView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
+    /// 自定义覆盖层模式下的关闭回调（带缩放过渡）；nil 时回退 sheet dismiss
+    var onClose: (() -> Void)? = nil
+    private func closeGrid() {
+        if let onClose { onClose() } else { dismiss() }
+    }
     @State private var query = ""
     @State private var showPrivateAlert = false
     @FocusState private var searchFocused: Bool
@@ -637,14 +699,16 @@ struct TabsGridView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
-                        .padding(.bottom, 20)
+                        .padding(.bottom, 88)
                     }
                 }
                 .scrollDismissesKeyboard(.immediately)
             }
         }
         .environment(\.colorScheme, .light)
-        .safeAreaInset(edge: .bottom, spacing: 0) { tabsBottomBar }
+        // 底栏悬浮贴最下边（忽略底部安全区，间距只留 10pt，与主界面底栏一致）
+        .overlay(alignment: .bottom) { tabsBottomBar }
+        .ignoresSafeArea(.container, edges: .bottom)
         .alert("无痕浏览", isPresented: $showPrivateAlert) {
             Button("好", role: .cancel) {}
         } message: {
@@ -687,7 +751,7 @@ struct TabsGridView: View {
     /// 底部悬浮栏（照参考图）：左圆形玻璃 + / 中间胶囊分段（无痕浏览 · n个标签页选中白底）/ 右蓝色圆形勾
     private var tabsBottomBar: some View {
         HStack(spacing: 12) {
-            Button { store.newTab(); dismiss() } label: {
+            Button { store.newTab(); closeGrid() } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(.black)
@@ -724,7 +788,7 @@ struct TabsGridView: View {
             .frame(height: 56)
             .glassCapsule()
 
-            Button { dismiss() } label: {
+            Button { closeGrid() } label: {
                 Image(systemName: "checkmark")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.white)
@@ -738,7 +802,7 @@ struct TabsGridView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 8)
+        .padding(.bottom, 10)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {
@@ -751,7 +815,7 @@ struct TabsGridView: View {
         return VStack(alignment: .leading, spacing: 9) {
             ZStack(alignment: .topTrailing) {
                 Button {
-                    store.selectTab(tab.id); dismiss()
+                    store.selectTab(tab.id); closeGrid()
                 } label: {
                     snapshotCard(tab, isStart: isStart, isActive: isActive)
                 }
@@ -792,7 +856,7 @@ struct TabsGridView: View {
         }
         .contextMenu {
             Button {
-                store.selectTab(tab.id); dismiss()
+                store.selectTab(tab.id); closeGrid()
             } label: {
                 Label("打开标签页", systemImage: "square.on.square")
             }

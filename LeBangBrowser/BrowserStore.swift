@@ -38,6 +38,8 @@ final class BrowserStore: NSObject, ObservableObject {
     private var lastScrollY: CGFloat = 0
     private var scrollAccum: CGFloat = 0
     private var scrollAnchorY: CGFloat = 0
+    /// 底栏收缩/恢复防抖：两次切换至少间隔 0.35s，避免滚动临界处来回抖
+    private var lastBarToggle = Date.distantPast
     @Published var failedURLString: String?
     @Published var downloads: [DownloadItem] = []
     @Published var adBlockEnabled = UserDefaults.standard.object(forKey: "adBlock") as? Bool ?? true
@@ -216,8 +218,8 @@ final class BrowserStore: NSObject, ObservableObject {
         // 起始页不加载网页，由 SwiftUI StartPageView 显示
         w.scrollView.keyboardDismissMode = .onDrag
         // 底栏悬浮覆盖网页：给滚动内容留底部内边距，页面尾部不被胶囊挡住
-        w.scrollView.contentInset.bottom = 78
-        w.scrollView.verticalScrollIndicatorInsets.bottom = 78
+        w.scrollView.contentInset.bottom = 66
+        w.scrollView.verticalScrollIndicatorInsets.bottom = 66
         observations[tab.id, default: []].append(
             w.scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak w] sv, _ in
                 // 在 KVO 回调里直接读手势状态（主线程），再切回 MainActor 改状态
@@ -265,7 +267,7 @@ final class BrowserStore: NSObject, ObservableObject {
 
     /// 点小胶囊 / 切标签 / 新页面时恢复完整底栏
     func expandBar() {
-        if barCompact { barCompact = false }
+        if barCompact { barCompact = false; lastBarToggle = Date() }
         scrollAccum = 0
         if let y = activeWebView?.scrollView.contentOffset.y {
             lastScrollY = y; scrollAnchorY = y
@@ -282,9 +284,11 @@ final class BrowserStore: NSObject, ObservableObject {
         // 回到顶部附近：立即恢复完整底栏
         if y <= topY + 24 {
             scrollAccum = 0; scrollAnchorY = y
-            if barCompact { barCompact = false }
+            if barCompact { barCompact = false; lastBarToggle = Date() }
             return
         }
+        // 防抖：刚切换过底栏状态 0.35s 内不再反向切换，只累积位移
+        let cooledDown = Date().timeIntervalSince(lastBarToggle) > 0.35
         // 程序化跳转（锚点/恢复位置/页面重排）的大位移不算用户滚动
         guard dragging, abs(delta) < 120 else {
             scrollAccum = 0; scrollAnchorY = y
@@ -299,15 +303,17 @@ final class BrowserStore: NSObject, ObservableObject {
             // 向下滚累积 >56pt（且已离开顶部一段距离）→ 收缩；
             // 快速下甩（pan 速度向上为负）阈值放宽到 32pt，跟手
             let threshold: CGFloat = velocityY < -700 ? 32 : 56
-            if scrollAccum > threshold && y > topY + 90 {
+            if cooledDown, scrollAccum > threshold && y > topY + 90 {
                 barCompact = true
+                lastBarToggle = Date()
                 scrollAccum = 0; scrollAnchorY = y
             }
         } else {
             // 向上滚累积 >36pt → 恢复；快速上甩更灵敏
             let threshold: CGFloat = velocityY > 700 ? -20 : -36
-            if scrollAccum < threshold {
+            if cooledDown, scrollAccum < threshold {
                 barCompact = false
+                lastBarToggle = Date()
                 scrollAccum = 0; scrollAnchorY = y
             }
         }

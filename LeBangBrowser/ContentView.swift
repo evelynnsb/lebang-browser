@@ -848,7 +848,11 @@ struct VideoSniffSheet: View {
                                 }
                             }
                         } header: {
-                            Text(store.sniffStatus)
+                            HStack {
+                                Text(store.sniffStatus)
+                                Spacer()
+                                Button("重新嗅探") { store.collectVideos {} }
+                            }
                         } footer: {
                             Text("点一个弹出小窗；再点底部「小窗播放」可继续开，多个小窗同时播放。")
                         }

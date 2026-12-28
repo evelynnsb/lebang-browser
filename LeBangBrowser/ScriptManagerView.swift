@@ -24,6 +24,14 @@ struct ScriptManagerView: View {
                             .font(.caption).foregroundStyle(.red)
                     }
                 }
+                Section("验证注入") {
+                    Toggle("脚本自检（打开任意网页右下角显示标记）", isOn: Binding(
+                        get: { store.selfCheckScript?.enabled ?? false },
+                        set: { store.setSelfCheck($0) }
+                    ))
+                    Text("开启后打开任意网页，看到绿色「乐邦脚本自检 ✓」说明注入链路通；看不到就是注入没通。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if store.scripts.isEmpty {
                     Text("还没有脚本。在 GreasyFork 等网站点「安装此脚本」会自动弹出安装确认；也可以点右上角 + 手动粘贴。")
                         .foregroundStyle(.secondary)
@@ -38,7 +46,7 @@ struct ScriptManagerView: View {
                                 Text(store.scriptStatusText(s))
                                     .foregroundStyle(store.injectedScriptNames.contains(s.name)
                                         ? Color.green : Color.secondary)
-                                Text(s.runAtDocumentStart ? "document-start" : "document-end")
+                                Text(s.runAt); if s.noFrames { Text("@noframes") }
                                 if !s.requires.isEmpty { Text("@require×\(s.requires.count)") }
                             }
                             .font(.caption2).foregroundStyle(.secondary)

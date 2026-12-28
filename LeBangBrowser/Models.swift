@@ -61,9 +61,16 @@ struct UserScript: Identifiable, Codable, Equatable {
     var scriptDescription: String { Self.metaValues(code, key: "description").first ?? "" }
     var author: String { Self.metaValues(code, key: "author").first ?? "" }
     var namespace: String { Self.metaValues(code, key: "namespace").first ?? "" }
-    var runAtDocumentStart: Bool {
-        (Self.metaValues(code, key: "run-at").first ?? "").contains("document-start")
+    var runAt: String {
+        let v = (Self.metaValues(code, key: "run-at").first ?? "document-end").lowercased()
+        if v.contains("document-start") { return "document-start" }
+        if v.contains("document-idle") { return "document-idle" }
+        if v.contains("document-body") { return "document-body" }
+        return "document-end"
     }
+    var runAtDocumentStart: Bool { runAt == "document-start" }
+    var noFrames: Bool { !Self.metaValues(code, key: "noframes").isEmpty
+        || code.contains("@noframes") && Self.metaBlock(code).contains("@noframes") }
     /// 只解析 ==UserScript== 头部块，避免正文里 // @name 之类误判
     static func metaBlock(_ code: String) -> String {
         guard let start = code.range(of: "==UserScript=="),
@@ -204,7 +211,7 @@ struct SniffedVideo: Identifiable, Hashable {
     let kind: String          // m3u8 / mp4 / video
     let pageURL: String       // 嗅探到时所在页面，播放时作 Referer
     let title: String
-    var priority: Int { kind == "m3u8" ? 0 : (kind == "mp4" ? 1 : 2) }
+    var priority: Int { ["m3u8":0,"mpd":1,"mp4":2,"webm":3,"flv":4][kind] ?? 5 }
 }
 
 @MainActor
@@ -242,7 +249,10 @@ final class FloatingWindow: ObservableObject, Identifiable {
                 guard let self else { return }
                 if item.status == .readyToPlay { self.isReady = true; self.errorMessage = nil }
                 if item.status == .failed {
-                    self.errorMessage = "播放失败：\(item.error?.localizedDescription ?? "源不可用，可能已过期或防盗链")"
+                    let ext = self.url.pathExtension.lowercased()
+                    let hint = ["mpd","webm","flv"].contains(ext)
+                        ? "（AVPlayer 不支持 \(ext) 格式，换 m3u8/mp4 源）" : "（源可能已过期或防盗链）"
+                    self.errorMessage = "播放失败：\(item.error?.localizedDescription ?? "源不可用")\(hint)"
                 }
             }
         }

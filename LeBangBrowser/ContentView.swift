@@ -18,120 +18,93 @@ struct ContentView: View {
     @State private var barDragY: CGFloat = 0
     // 0 未判定 / 1 横向切标签 / 2 纵向上滑进标签网格（方向锁定，防误触）
     @State private var barDragAxis = 0
-    /// 上滑进度 0~1：页面随手指缩小上移，松手回弹或进网格
-    private var tabDragProgress: CGFloat { min(1, max(0, -barDragY / 72)) }
     @FocusState private var addressFocused: Bool
 
     private var isStartPage: Bool { store.activeTab?.urlString == BrowserStore.startPageURL }
     private var compact: Bool { store.barCompact && !editingAddress }
 
-    /// 状态栏高度（顶部安全区）：横屏为 0，旋转后随布局重算
-    private var topSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
-            .first ?? 0
-    }
-
-    /// 状态栏区域毛玻璃背景（仿 Safari）：网页从状态栏下方开始，
-    /// 状态栏底下是毛玻璃条而不是网页内容，时间/信号始终清晰。
-    /// 起始页（自有背景）与标签网格（渐变已延伸到顶部）不加；
-    /// 全屏视频是独立 fullScreenCover 且隐藏状态栏，不受影响。
-    @ViewBuilder
-    private var statusBarBackdrop: some View {
-        if !isStartPage && !showTabs && topSafeInset > 0 {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(height: 0.5)
-                }
-                .frame(height: topSafeInset)
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
-        }
-    }
-
     var body: some View {
-        ZStack(alignment: .bottom) {
+        // 布局原则（第二次底栏全坏后定版，不再改根布局）：
+        // 根视图尊重系统安全区，底栏由 safeAreaInset(edge: .bottom) 承载，
+        // 自然位于 home indicator 上方——上一版根视图 ignoresSafeArea 把底栏
+        // 压进屏幕物理底边，落入系统 home 手势区，地址栏与按钮全部点不动。
+        // 网页/起始页/标签网格各自在安全区内排版，背景图可单独延伸到边缘。
+        ZStack {
+            // 状态栏区域底色（只作背景，不参与命中）
+            Color(.systemBackground)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
+            // 页面内容：顶部在状态栏下方，底部由 safeAreaInset 预留底栏空间
             ZStack(alignment: .top) {
-                    if isStartPage {
-                        StartPageView(open: { url in store.navigate(url) },
-                                      onEdit: { showStartSettings = true })
-                            .environmentObject(store)
-                    } else if let tab = store.activeTab {
-                        WebViewContainer(tab: tab).id(tab.id)
-                            // 根视图忽略安全区后，网页顶部显式留出状态栏高度，
-                            // 否则网页顶栏会钻到状态栏时间/信号下面重叠（B站实测）
-                            .padding(.top, topSafeInset)
-                    }
-                    if store.isLoading && !isStartPage {
-                        ProgressView(value: store.progress)
-                            .padding(.top, topSafeInset)
-                            .progressViewStyle(.linear)
-                            .tint(.accentColor)
-                            .allowsHitTesting(false)
-                    }
-                    if let err = store.loadError {
-                        loadErrorView(err)
-                    }
+                if isStartPage {
+                    StartPageView(open: { url in store.navigate(url) },
+                                  onEdit: { showStartSettings = true })
+                        .environmentObject(store)
+                } else if let tab = store.activeTab {
+                    WebViewContainer(tab: tab).id(tab.id)
                 }
-            .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
-            .scaleEffect(1 - 0.07 * tabDragProgress)
-            .offset(x: barDragX * 0.22, y: -16 * tabDragProgress)
-            .opacity(1 - 0.12 * tabDragProgress)
-            // 底栏悬浮在网页之上（仿 Safari），收缩时网页不重新布局
-            VStack(spacing: 0) {
-                if (!store.sniffedVideos.isEmpty || store.pageVideoPlaying) && !isStartPage {
-                    HStack {
-                        Spacer()
-                        // 播放中点按直接把当前播放内容弹出小窗（续播进度）；
-                        // 未播放时打开嗅探列表选源。只有一个按钮，不重复出现
-                        Button {
-                            if store.pageVideoPlaying {
-                                store.popoutCurrentVideo()
-                            } else {
-                                store.collectVideos { showVideos = true }
-                            }
-                        } label: {
-                            Label(store.pageVideoPlaying ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))",
-                                  systemImage: "play.rectangle.on.rectangle.fill")
-                                .font(.subheadline.bold())
-                                .padding(.horizontal, 14).padding(.vertical, 9)
-                                .background(Color.accentColor, in: Capsule())
-                                .foregroundStyle(.white)
-                                .shadow(radius: 6, y: 2)
-                        }
-                    }
-                    .padding(.trailing, 14).padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                if store.isLoading && !isStartPage {
+                    ProgressView(value: store.progress)
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .allowsHitTesting(false)
                 }
-                bottomBar
+                if let err = store.loadError {
+                    loadErrorView(err)
+                }
             }
-            .offset(y: barDragY)
-            .scaleEffect(1 + 0.03 * tabDragProgress, anchor: .bottom)
-            .zIndex(150)
-            // 根视图已忽略安全区，底栏靠自身 padding.bottom 12 距物理底边，
-            // 完整显示不裁切（旧版此处再 ignoresSafeArea 会把底栏顶出屏幕下沿）
-            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
-            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.pageVideoPlaying)
-            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
+            .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
+
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
             }
+
+            // 标签网格覆盖层：关闭时不存在于视图树，不残留透明层挡命中
             if showTabs {
                 TabsGridView(onClose: { closeTabs() }).environmentObject(store)
-                    .transition(.scale(scale: 0.84, anchor: .bottom)
-                        .combined(with: .opacity))
-                    .allowsHitTesting(showTabs)
+                    .transition(.opacity)
                     .zIndex(200)
             }
         }
-        .overlay(alignment: .top) { statusBarBackdrop }
-        // 统一忽略容器安全区，顶部/底部间距全部显式控制：
-        // 网页/齿轮/搜索栏留 topSafeInset，底栏距物理底边 12pt 完整显示。
-        // 键盘安全区不受影响，编辑地址时底栏仍随键盘上移。
-        .ignoresSafeArea(.container, edges: [.top, .bottom])
+        // 底栏：系统布局承载，底部只留小 padding，靠安全区自然贴近底部，
+        // 不裁切、不进 home 手势区。标签网格打开时隐藏（网格自带底部栏）。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !showTabs {
+                VStack(spacing: 0) {
+                    if (!store.sniffedVideos.isEmpty || store.pageVideoPlaying) && !isStartPage {
+                        HStack {
+                            Spacer()
+                            // 播放中点按直接把当前播放内容弹出小窗（续播进度）；
+                            // 未播放时打开嗅探列表选源。只有一个按钮，不重复出现
+                            Button {
+                                if store.pageVideoPlaying {
+                                    store.popoutCurrentVideo()
+                                } else {
+                                    store.collectVideos { showVideos = true }
+                                }
+                            } label: {
+                                Label(store.pageVideoPlaying ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))",
+                                      systemImage: "play.rectangle.on.rectangle.fill")
+                                    .font(.subheadline.bold())
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(Color.accentColor, in: Capsule())
+                                    .foregroundStyle(.white)
+                                    .shadow(radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.trailing, 14).padding(.bottom, 8)
+                        .transition(.opacity)
+                    }
+                    bottomBar
+                }
+                .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
+                .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.pageVideoPlaying)
+                .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
+            }
+        }
+        .animation(.spring(response: 0.42, dampingFraction: 0.88), value: showTabs)
         .sheet(isPresented: $showLibrary) { LibraryView().environmentObject(store) }
         .sheet(isPresented: $showScripts) { ScriptManagerView().environmentObject(store) }
         .sheet(item: Binding(get: { store.pendingScriptInstall },
@@ -202,13 +175,18 @@ struct ContentView: View {
     // MARK: 底部栏（照抄 iOS 26 Safari：左圆形后退 + 中间胶囊地址栏 + 右圆形标签，悬浮毛玻璃）
     @ViewBuilder
     private var bottomBar: some View {
-        if compact && !isStartPage {
-            compactCapsule
-                .transition(.scale(scale: 0.72, anchor: .bottom).combined(with: .opacity))
-        } else {
-            fullBottomBar
-                .transition(.scale(scale: 0.92, anchor: .bottom).combined(with: .opacity))
+        // 固定高度 60：完整栏与小胶囊切换时 safeAreaInset 高度不变，
+        // 网页不因底栏收缩/恢复而重新布局跳动
+        Group {
+            if compact && !isStartPage {
+                compactCapsule
+                    .transition(.opacity)
+            } else {
+                fullBottomBar
+                    .transition(.opacity)
+            }
         }
+        .frame(height: 60, alignment: .bottom)
     }
 
     /// 向下滚动后的小胶囊（仿 Safari）：只显域名，居中悬浮，半透明毛玻璃，点按恢复
@@ -229,8 +207,7 @@ struct ContentView: View {
         .contentShape(Capsule())
         .glassCapsule()
         .opacity(0.92)
-        .offset(x: barDragX)
-        .padding(.bottom, 12)
+        .padding(.bottom, 4)
         .accessibilityLabel("展开地址栏，当前网站 \(displayHost)")
         .accessibilityAddTraits(.isButton)
         // 点按恢复完整底栏；上滑进标签网格、左右滑切标签（统一跟手手势，见 barDragGesture）
@@ -248,7 +225,6 @@ struct ContentView: View {
                 }
             }
             addressCapsule
-                .offset(x: barDragX)
                 // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格（跟手+方向锁定）
                 .simultaneousGesture(barDragGesture)
                 .contextMenu {
@@ -290,7 +266,7 @@ struct ContentView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
-        .padding(.bottom, 12)
+        .padding(.bottom, 4)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
 
@@ -301,7 +277,7 @@ struct ContentView: View {
     // 松手判定：上滑 >48pt 或快速上甩（预测位移 <-120 且实移 >22）进网格；
     // 横滑 >56pt 或快速横甩（预测 >130 且实移 >28）切标签；其余 spring 回弹。
     private var barDragGesture: some Gesture {
-        DragGesture(minimumDistance: 6)
+        DragGesture(minimumDistance: 8)
             .onChanged { v in
                 guard !editingAddress else { return }
                 let w = v.translation.width, h = v.translation.height
@@ -311,13 +287,9 @@ struct ContentView: View {
                     else if abs(w) > abs(h) * 1.1 { barDragAxis = 1 }
                     else { return }
                 }
-                if barDragAxis == 2 {
-                    barDragY = max(-84, min(0, h * 0.72))
-                    barDragX = 0
-                } else {
-                    barDragX = max(-76, min(76, w * 0.38))
-                    barDragY = 0
-                }
+                // 只记录方向，不位移视图（命中区与视觉保持一致）
+                barDragX = w
+                barDragY = h
             }
             .onEnded { v in
                 let axis = barDragAxis
@@ -347,8 +319,7 @@ struct ContentView: View {
         }
     }
 
-    /// 打开标签网格：快照异步生成（takeSnapshot 本身异步，不挡动画），
-    /// 网格以 spring 从底部缩放展开，近似 Safari 当前页缩成卡片的效果
+    /// 打开标签网格：快照异步生成（takeSnapshot 本身异步，不挡动画），网格淡入
     private func openTabs() {
         barDragAxis = 0; barDragX = 0; barDragY = 0
         store.captureSnapshot()
@@ -645,12 +616,6 @@ struct StartPageView: View {
         StartBackgrounds.isDark(store.startBackground)
     }
     private var titleColor: Color { darkBackground ? .white : .primary }
-    /// 状态栏高度：齿轮与内容必须在安全区下方（背景图铺满全屏会把 ZStack 撑到物理边缘）
-    private var topSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
-            .first ?? 0
-    }
     private var itemColor: Color { darkBackground ? .white : .primary }
 
     var body: some View {
@@ -658,6 +623,7 @@ struct StartPageView: View {
             StartBackgroundView(value: store.startBackground,
                                 photoVersion: store.startPhotoVersion)
                 .ignoresSafeArea()
+                .allowsHitTesting(false)
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     if store.showStartFavorites {
@@ -675,8 +641,8 @@ struct StartPageView: View {
                     Spacer(minLength: 40)
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, topSafeInset + 32)
-                .padding(.bottom, 76)
+                .padding(.top, 32)
+                .padding(.bottom, 24)
             }
             Button { onEdit() } label: {
                 Image(systemName: "gearshape.fill")
@@ -688,7 +654,7 @@ struct StartPageView: View {
             }
             .buttonStyle(.plain)
             .padding(.trailing, 16)
-            .padding(.top, topSafeInset + 8)
+            .padding(.top, 8)
             .accessibilityLabel("起始页设置")
         }
     }
@@ -899,12 +865,6 @@ struct TabsGridView: View {
     @State private var query = ""
     @State private var showPrivateAlert = false
     @FocusState private var searchFocused: Bool
-    private var topSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.safeAreaInsets.top }
-            .first ?? 0
-    }
-
     private var filteredTabs: [BrowserTab] {
         guard !query.isEmpty else { return store.tabs }
         return store.tabs.filter {
@@ -922,6 +882,7 @@ struct TabsGridView: View {
                          Color(red: 0.80, green: 0.85, blue: 0.91)],
                 startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
+                .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 searchBar
@@ -951,7 +912,7 @@ struct TabsGridView: View {
             }
         }
         .environment(\.colorScheme, .light)
-        // 底栏悬浮贴最下边：根视图已忽略安全区，距物理底边 12pt 完整显示
+        // 网格底部栏在安全区内悬浮，距安全区底边 4pt，不进 home 手势区
         .overlay(alignment: .bottom) { tabsBottomBar }
         .alert("无痕浏览", isPresented: $showPrivateAlert) {
             Button("好", role: .cancel) {}
@@ -988,7 +949,7 @@ struct TabsGridView: View {
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         .padding(.horizontal, 16)
-        .padding(.top, topSafeInset + 12)
+        .padding(.top, 12)
         .padding(.bottom, 6)
     }
 
@@ -1046,7 +1007,7 @@ struct TabsGridView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 12)
+        .padding(.bottom, 4)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {
@@ -1383,24 +1344,18 @@ struct ShareURL: Identifiable {
 }
 
 
-// MARK: - iOS 26 Liquid Glass（低版本回退毛玻璃）
+// MARK: - 胶囊/圆形毛玻璃（纯材质背景，不用 glassEffect：
+// glassEffect 挂在含按钮/Menu/手势的容器上是底栏失效的嫌疑项之一，
+// 优先保证能点，视觉用 ultraThinMaterial 近似）
 extension View {
-    @ViewBuilder func glassCapsule() -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: Capsule())
-        } else {
-            self.background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        }
+    func glassCapsule() -> some View {
+        self.background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
     }
-    @ViewBuilder func glassCircle() -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: Circle())
-        } else {
-            self.background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        }
+    func glassCircle() -> some View {
+        self.background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
     }
 }

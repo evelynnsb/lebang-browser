@@ -8,12 +8,15 @@ struct WebViewContainer: UIViewRepresentable {
     let tab: BrowserTab
     func makeUIView(context: Context) -> WKWebView {
         let w = store.webView(for: tab)
-        // 网页顶部对齐安全区下沿：禁止系统再自动加顶部 inset（会留白边/双重偏移），
-        // 顶部 inset 恒为 0，页面（含 fixed 顶栏）从状态栏下方开始，不与时间/信号重叠。
-        // 底部 inset 由 BrowserStore 手动设（给悬浮底栏留位），这里不动。
+        // 网页在系统安全区内排版（根视图不忽略安全区）：顶部在状态栏下方，
+        // 页面（含 fixed 顶栏）不与时间/信号重叠；底部由 safeAreaInset 预留底栏空间。
+        // 禁止系统自动加 inset，上下恒为 0，避免白边/双重偏移与页尾大片空白
+        // （BrowserStore 旧版设的底部 66 是悬浮底栏时代的留位，现已不需要）。
         w.scrollView.contentInsetAdjustmentBehavior = .never
         w.scrollView.contentInset.top = 0
+        w.scrollView.contentInset.bottom = 0
         w.scrollView.verticalScrollIndicatorInsets.top = 0
+        w.scrollView.verticalScrollIndicatorInsets.bottom = 0
         // 加载/滚动回弹时露出的是页面协调的系统背景，而不是透明黑
         w.scrollView.isScrollEnabled = true
         w.scrollView.panGestureRecognizer.isEnabled = true

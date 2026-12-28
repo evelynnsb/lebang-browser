@@ -138,6 +138,9 @@ final class BrowserStore: NSObject, ObservableObject {
     }
     func selectTab(_ id: UUID) {
         captureSnapshot()
+        if id != activeTabID {
+            sniffedVideos = []; blobDetected = false; sniffStatus = "还没嗅探"
+        }
         activeTabID = id; expandBar(); refreshNavState()
         touchTab(id)
     }
@@ -227,10 +230,20 @@ final class BrowserStore: NSObject, ObservableObject {
                 let topInset = sv.adjustedContentInset.top
                 let dragging = sv.isDragging || sv.isDecelerating
                 let velocityY = sv.panGestureRecognizer.velocity(in: sv).y
-                Task { @MainActor in
-                    guard let self, let w, w === self.activeWebView else { return }
-                    self.handleScroll(y: y, topInset: topInset,
-                                      dragging: dragging, velocityY: velocityY)
+                // contentOffset KVO 在主线程触发：同步处理，不要每帧派一个 Task
+                // （滚动时上百个 Task 排队，累积位移判定会被延迟/打乱，底栏不缩小）
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        guard let self, let w, w === self.activeWebView else { return }
+                        self.handleScroll(y: y, topInset: topInset,
+                                          dragging: dragging, velocityY: velocityY)
+                    }
+                } else {
+                    Task { @MainActor in
+                        guard let self, let w, w === self.activeWebView else { return }
+                        self.handleScroll(y: y, topInset: topInset,
+                                          dragging: dragging, velocityY: velocityY)
+                    }
                 }
             })
         if tab.urlString != Self.startPageURL, let url = URL(string: tab.urlString) {
@@ -288,9 +301,12 @@ final class BrowserStore: NSObject, ObservableObject {
             return
         }
         // 防抖：刚切换过底栏状态 0.35s 内不再反向切换，只累积位移
-        let cooledDown = Date().timeIntervalSince(lastBarToggle) > 0.35
-        // 程序化跳转（锚点/恢复位置/页面重排）的大位移不算用户滚动
-        guard dragging, abs(delta) < 120 else {
+        let cooledDown = Date().timeIntervalSince(lastBarToggle) > 0.15
+        // 程序化跳转（锚点/恢复位置/页面重排）的大位移不算用户滚动；
+        // 不再硬性要求 dragging：惯性滚动/手势状态读不到时 dragging 可能为 false，
+        // 之前会把累积清零导致永远不缩小。靠大位移过滤 + 累积阈值防误触。
+        _ = dragging
+        guard abs(delta) < 120 else {
             scrollAccum = 0; scrollAnchorY = y
             return
         }
@@ -302,15 +318,15 @@ final class BrowserStore: NSObject, ObservableObject {
         if !barCompact {
             // 向下滚累积 >56pt（且已离开顶部一段距离）→ 收缩；
             // 快速下甩（pan 速度向上为负）阈值放宽到 32pt，跟手
-            let threshold: CGFloat = velocityY < -700 ? 32 : 56
-            if cooledDown, scrollAccum > threshold && y > topY + 90 {
+            let threshold: CGFloat = velocityY < -700 ? 24 : 40
+            if cooledDown, scrollAccum > threshold && y > topY + 60 {
                 barCompact = true
                 lastBarToggle = Date()
                 scrollAccum = 0; scrollAnchorY = y
             }
         } else {
             // 向上滚累积 >36pt → 恢复；快速上甩更灵敏
-            let threshold: CGFloat = velocityY > 700 ? -20 : -36
+            let threshold: CGFloat = velocityY > 700 ? -16 : -28
             if cooledDown, scrollAccum < threshold {
                 barCompact = false
                 lastBarToggle = Date()
@@ -324,6 +340,7 @@ final class BrowserStore: NSObject, ObservableObject {
         guard !text.isEmpty, let tab = activeTab else { return }
         let w = webView(for: tab)
         expandBar()
+        sniffedVideos = []; blobDetected = false; sniffStatus = "还没嗅探"
         loadError = nil; failedURLString = nil
         let url: URL?
         if text.contains("://") || text.hasPrefix("about:") || text.hasPrefix("data:") {
@@ -1322,11 +1339,20 @@ final class BrowserStore: NSObject, ObservableObject {
     func collectVideos(completion: @escaping () -> Void) {
         sniffStatus = "嗅探中…"
         guard let w = activeWebView else { sniffStatus = "当前没有网页"; completion(); return }
-        // 主框架全量扫描 + 广播给所有 iframe（跨域 iframe 靠各自嗅探器回报）
-        w.evaluateJavaScript("window.__lebangCollectVideos && window.__lebangCollectVideos()",
-                             in: nil, in: .page) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                guard let self else { completion(); return }
+        // 主框架全量扫描 + 广播给所有 iframe（跨域 iframe 靠各自嗅探器回报）；
+        // 页面上没有嗅探器（恢复的标签/BFCache/WKUserScript 没跑到）先补注入再扫
+        w.evaluateJavaScript("typeof window.__lebangCollectVideos === 'function'",
+                             in: nil, in: .page) { [weak self, weak w] result in
+            guard let self, let w else { completion(); return }
+            let hasSniffer = (try? result.get() as? Bool) == true
+            if !hasSniffer {
+                w.evaluateJavaScript(Self.snifferJS, in: nil, in: .page) { _ in }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hasSniffer ? 0 : 0.4)) {
+                w.evaluateJavaScript("window.__lebangCollectVideos && window.__lebangCollectVideos()",
+                                     in: nil, in: .page) { _ in }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hasSniffer ? 0.9 : 1.6)) {
                 let n = self.sniffedVideos.count
                 self.sniffStatus = n > 0 ? "嗅探到 \(n) 个视频" :
                     (self.blobDetected ? "检测到 blob 直播流，但还没拦截到直链：点播放等画面出来再重新嗅探"
@@ -1607,7 +1633,8 @@ extension BrowserStore: WKNavigationDelegate {
                 self.injectedScriptNames = []
                 self.expandBar()
                 self.loadError = nil; self.failedURLString = nil
-                self.sniffedVideos = []; self.blobDetected = false; self.sniffStatus = "还没嗅探"
+                // 不要在这里清嗅探结果：重定向/站内跳转/播放器触发的导航会把
+                // 刚嗅到的视频清掉，小窗按钮永远不出现。清理由 navigate/selectTab 做。
             }
         }
     }
@@ -1617,6 +1644,22 @@ extension BrowserStore: WKNavigationDelegate {
             self.syncTab(from: webView)
             // 兜底注入：WKUserScript 没跑到的（装脚本前打开的页等）在这里补上
             self.injectScriptsFallback(into: webView)
+            // 嗅探器兜底：页面上没有就补注入并立即扫一遍（恢复标签/BFCache 常见）
+            if webView === self.activeWebView {
+                webView.evaluateJavaScript("typeof window.__lebangCollectVideos === 'function'",
+                                           in: nil, in: .page) { [weak self, weak webView] result in
+                    guard let self, let webView,
+                          (try? result.get() as? Bool) != true else { return }
+                    webView.evaluateJavaScript(Self.snifferJS, in: nil, in: .page) { _ in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            webView.evaluateJavaScript(
+                                "window.__lebangCollectVideos && window.__lebangCollectVideos()",
+                                in: nil, in: .page) { _ in }
+                        }
+                    }
+                    _ = self
+                }
+            }
             if let u = webView.url?.absoluteString, u.hasPrefix("http") {
                 self.history.removeAll { $0.urlString == u }
                 self.history.insert(HistoryItem(title: webView.title ?? u, urlString: u), at: 0)
@@ -1816,7 +1859,7 @@ extension BrowserStore: WKScriptMessageHandler {
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         let webView = message.webView
         Task { @MainActor in
-            let fromActive = webView == nil || webView === self.activeWebView
+            let fromActive = webView == nil || self.activeWebView == nil || webView === self.activeWebView
             if type == "script_ran" {
                 guard fromActive else { return }
                 if let name = body["name"] as? String,

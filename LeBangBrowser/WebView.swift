@@ -15,6 +15,8 @@ struct WebViewContainer: UIViewRepresentable {
         w.scrollView.contentInset.top = 0
         w.scrollView.verticalScrollIndicatorInsets.top = 0
         // 加载/滚动回弹时露出的是页面协调的系统背景，而不是透明黑
+        w.scrollView.isScrollEnabled = true
+        w.scrollView.panGestureRecognizer.isEnabled = true
         w.isOpaque = true
         w.backgroundColor = .systemBackground
         w.scrollView.backgroundColor = .systemBackground

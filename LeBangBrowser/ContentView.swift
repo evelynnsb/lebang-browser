@@ -68,6 +68,7 @@ struct ContentView: View {
                         ProgressView(value: store.progress)
                             .progressViewStyle(.linear)
                             .tint(.accentColor)
+                            .allowsHitTesting(false)
                     }
                     if let err = store.loadError {
                         loadErrorView(err)
@@ -79,7 +80,7 @@ struct ContentView: View {
             .opacity(1 - 0.12 * tabDragProgress)
             // 底栏悬浮在网页之上（仿 Safari），收缩时网页不重新布局
             VStack(spacing: 0) {
-                if !store.sniffedVideos.isEmpty && !isStartPage && !compact {
+                if !store.sniffedVideos.isEmpty && !isStartPage {
                     HStack {
                         Spacer()
                         Button { store.collectVideos { showVideos = true } } label: {
@@ -99,6 +100,7 @@ struct ContentView: View {
             }
             .offset(y: barDragY)
             .scaleEffect(1 + 0.03 * tabDragProgress, anchor: .bottom)
+            .zIndex(150)
             // 贴到屏幕最下边：忽略底部安全区（原来被 home indicator 安全区顶起约 34pt，显得靠上），
             // 只靠各栏自己的 padding.bottom 10 留小间距，贴近原生 Safari
             .ignoresSafeArea(.container, edges: .bottom)
@@ -111,6 +113,7 @@ struct ContentView: View {
                 TabsGridView(onClose: { closeTabs() }).environmentObject(store)
                     .transition(.scale(scale: 0.84, anchor: .bottom)
                         .combined(with: .opacity))
+                    .allowsHitTesting(showTabs)
                     .zIndex(200)
             }
         }
@@ -139,13 +142,9 @@ struct ContentView: View {
         .sheet(isPresented: $showDownloads) {
             DownloadsView().environmentObject(store)
         }
-        // 双指捏合进标签网格（仿 Safari）
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onEnded { scale in
-                    if scale < 0.65 { openTabs() }
-                }
-        )
+        // 注意：不要在根视图挂 simultaneousGesture（捏合进网格曾在此）——
+        // 它覆盖全屏，会与底栏按钮/上滑手势及小窗捏合互相干扰，底栏三件套一起失效。
+        // 进标签网格只走：最右标签按钮、地址栏上滑。
     }
 
     private func loadErrorView(_ err: String) -> some View {
@@ -223,17 +222,6 @@ struct ContentView: View {
                 circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
                     store.goBack()
                 }
-                .contextMenu {
-                    Button { store.goForward() } label: {
-                        Label("前进", systemImage: "chevron.right")
-                    }.disabled(!store.canGoForward)
-                    Button { showShare = true } label: {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                    }.disabled(isStartPage)
-                    Button { showLibrary = true } label: {
-                        Label("书签与历史", systemImage: "book")
-                    }
-                }
             }
             addressCapsule
                 .offset(x: barDragX)
@@ -272,17 +260,8 @@ struct ContentView: View {
                 circleButton(icon: "square.on.square", disabled: false) {
                     openTabs()
                 }
-                .contextMenu {
-                    Button { store.newTab() } label: {
-                        Label("新建标签页", systemImage: "plus")
-                    }
-                    Button { showLibrary = true } label: {
-                        Label("书签与历史", systemImage: "book")
-                    }
-                    Button { showShare = true } label: {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                    }.disabled(isStartPage)
-                }
+                .accessibilityLabel("标签页")
+                .zIndex(2)
             }
         }
         .padding(.horizontal, 16)
@@ -298,14 +277,14 @@ struct ContentView: View {
     // 松手判定：上滑 >48pt 或快速上甩（预测位移 <-120 且实移 >22）进网格；
     // 横滑 >56pt 或快速横甩（预测 >130 且实移 >28）切标签；其余 spring 回弹。
     private var barDragGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 6)
             .onChanged { v in
                 guard !editingAddress else { return }
                 let w = v.translation.width, h = v.translation.height
                 if barDragAxis == 0 {
-                    guard max(abs(w), abs(h)) > 10 else { return }
-                    if abs(h) > abs(w) * 1.25 { barDragAxis = 2 }
-                    else if abs(w) > abs(h) * 1.25 { barDragAxis = 1 }
+                    guard max(abs(w), abs(h)) > 6 else { return }
+                    if abs(h) > abs(w) * 1.1 { barDragAxis = 2 }
+                    else if abs(w) > abs(h) * 1.1 { barDragAxis = 1 }
                     else { return }
                 }
                 if barDragAxis == 2 {
@@ -323,11 +302,12 @@ struct ContentView: View {
                 let w = v.translation.width, h = v.translation.height
                 let pw = v.predictedEndTranslation.width
                 let ph = v.predictedEndTranslation.height
-                if axis == 2, h < -48 || (h < -22 && ph < -120) {
+                // 兜底判定：方向锁定没成功（斜上滑等）也按位移判定，不依赖 axis
+                if (axis == 2 || axis == 0), h < -36 || (h < -18 && ph < -100) {
                     resetBarDrag()
                     openTabs()
-                } else if axis == 1,
-                          abs(w) > 56 || (abs(w) > 28 && abs(pw) > 130) {
+                } else if (axis == 1 || axis == 0),
+                          abs(w) > 48 || (abs(w) > 24 && abs(pw) > 110) {
                     resetBarDrag()
                     store.switchTab(offset: w < 0 ? 1 : -1)
                 } else {
@@ -346,12 +326,14 @@ struct ContentView: View {
     /// 打开标签网格：快照异步生成（takeSnapshot 本身异步，不挡动画），
     /// 网格以 spring 从底部缩放展开，近似 Safari 当前页缩成卡片的效果
     private func openTabs() {
+        barDragAxis = 0; barDragX = 0; barDragY = 0
         store.captureSnapshot()
         withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
             showTabs = true
         }
     }
     private func closeTabs() {
+        barDragAxis = 0; barDragX = 0; barDragY = 0
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             showTabs = false
         }
@@ -462,9 +444,9 @@ struct ContentView: View {
                         .background(Color.accentColor, in: Circle())
                 }
 
-                // 居中域名（点按编辑）
-                Button { beginEditing() } label: {
-                    HStack(spacing: 4) {
+                // 居中域名（点按编辑）：用 onTapGesture 而不是 Button，
+                // Button 的手势会和胶囊的 simultaneous DragGesture 抢夺，上滑进网格失效
+                HStack(spacing: 4) {
                         if !isStartPage && !isSecure {
                             Image(systemName: "lock.slash")
                                 .font(.system(size: 11))
@@ -477,8 +459,9 @@ struct ContentView: View {
                     .foregroundStyle(isStartPage ? Color.secondary : Color.primary)
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .onTapGesture { beginEditing() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("地址栏，点按编辑")
 
                 // 右侧刷新 / 停止
                 if !isStartPage {
@@ -1175,7 +1158,7 @@ struct ShareURL: Identifiable {
 extension View {
     @ViewBuilder func glassCapsule() -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(.regular.interactive(), in: Capsule())
+            self.glassEffect(.regular, in: Capsule())
         } else {
             self.background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
@@ -1184,7 +1167,7 @@ extension View {
     }
     @ViewBuilder func glassCircle() -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(.regular.interactive(), in: Circle())
+            self.glassEffect(.regular, in: Circle())
         } else {
             self.background(.ultraThinMaterial, in: Circle())
                 .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))

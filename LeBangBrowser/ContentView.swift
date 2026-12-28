@@ -496,16 +496,16 @@ struct FaviconView: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: min(14, size * 0.30), style: .continuous)
                 .fill(Color(.secondarySystemGroupedBackground))
                 .frame(width: size, height: size)
-                .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+                .shadow(color: .black.opacity(0.06), radius: size > 40 ? 4 : 1.5, y: 1)
             if let image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
                     .frame(width: size * 0.8, height: size * 0.8)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: min(10, size * 0.24), style: .continuous))
             } else {
                 Text(String(title.prefix(1)).uppercased())
                     .font(.system(size: size * 0.43, weight: .semibold))
@@ -590,11 +590,13 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - 标签页网格（仿 Safari）
+// MARK: - 标签页网格（原生 Safari 样式：浅灰蓝渐变 + 快照卡 + 卡下标题 + 悬浮底栏）
 struct TabsGridView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
     @State private var query = ""
+    @State private var showPrivateAlert = false
+    @FocusState private var searchFocused: Bool
 
     private var filteredTabs: [BrowserTab] {
         guard !query.isEmpty else { return store.tabs }
@@ -605,72 +607,130 @@ struct TabsGridView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 16),
-                                    GridItem(.flexible(), spacing: 16)], spacing: 20) {
-                    ForEach(filteredTabs) { tab in
-                        tabCard(tab)
+        ZStack {
+            // 浅灰蓝渐变背景（上浅下略深），照参考图
+            LinearGradient(
+                colors: [Color(red: 0.94, green: 0.96, blue: 0.98),
+                         Color(red: 0.88, green: 0.91, blue: 0.95),
+                         Color(red: 0.80, green: 0.85, blue: 0.91)],
+                startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                searchBar
+                ScrollView {
+                    if filteredTabs.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.title2).foregroundStyle(.secondary)
+                            Text("未找到标签页")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 90)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 16),
+                                            GridItem(.flexible(), spacing: 16)], spacing: 22) {
+                            ForEach(filteredTabs) { tab in
+                                tabCard(tab)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                        .padding(.bottom, 20)
                     }
                 }
-                .padding(16)
-                .padding(.bottom, 24)
+                .scrollDismissesKeyboard(.immediately)
             }
-            .searchable(text: $query, prompt: "搜索标签页")
-            .background(Color(.systemGroupedBackground))
-            .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom) { tabsBottomBar }
+        }
+        .environment(\.colorScheme, .light)
+        .safeAreaInset(edge: .bottom, spacing: 0) { tabsBottomBar }
+        .alert("无痕浏览", isPresented: $showPrivateAlert) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("暂未支持无痕浏览，当前仍为普通浏览。")
         }
     }
 
-    /// 标签网格底部栏（照抄 Safari）：左 + 圆形钮 / 中间胶囊分段（浏览·n个标签页·未命名）/ 右蓝色勾
+    /// 顶部搜索：Safari 风格毛玻璃胶囊
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Color.black.opacity(0.45))
+            TextField("搜索标签页", text: $query)
+                .font(.system(size: 16))
+                .foregroundStyle(.black)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($searchFocused)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Color.black.opacity(0.30))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 6)
+    }
+
+    /// 底部悬浮栏（照参考图）：左圆形玻璃 + / 中间胶囊分段（无痕浏览 · n个标签页选中白底）/ 右蓝色圆形勾
     private var tabsBottomBar: some View {
         HStack(spacing: 12) {
             Button { store.newTab(); dismiss() } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 50, height: 50)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.black)
+                    .frame(width: 56, height: 56)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .glassCircle()
             .accessibilityLabel("新建标签页")
 
-            HStack(spacing: 2) {
-                Button { dismiss() } label: {
-                    Text("浏览")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 40)
+            HStack(spacing: 0) {
+                // 无真实无痕功能：点按明确提示暂未支持，不假装进入无痕
+                Button { showPrivateAlert = true } label: {
+                    Text("无痕浏览")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Color.black.opacity(0.42))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 Text("\(store.tabs.count)个标签页")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .background(Color(.systemBackground).opacity(0.85), in: Capsule())
-                    .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
-                Text("未命名")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.black)
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(Color.white.opacity(0.94), in: Capsule())
+                    .shadow(color: .black.opacity(0.10), radius: 5, y: 1)
             }
-            .padding(5)
+            .padding(4)
+            .frame(height: 56)
             .glassCapsule()
 
             Button { dismiss() } label: {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 50, height: 50)
+                    .frame(width: 56, height: 56)
                     .background(Color.accentColor, in: Circle())
-                    .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 2)
+                    .shadow(color: Color.accentColor.opacity(0.35), radius: 9, y: 3)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -678,64 +738,121 @@ struct TabsGridView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == store.activeTabID
         let isStart = tab.urlString == BrowserStore.startPageURL
-        return VStack(spacing: 0) {
-            // 卡片头：标题 + 关闭
-            HStack(spacing: 6) {
-                Image(systemName: isStart ? "house" : "globe")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(isStart ? "起始页" : (tab.title.isEmpty ? host(of: tab.urlString) : tab.title))
-                    .font(.caption).lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 0)
-                Button { store.closeTab(tab.id) } label: {
+        let displayTitle = isStart ? "起始页"
+            : (tab.title.isEmpty ? host(of: tab.urlString) : tab.title)
+        // 注意：选卡与关闭必须是两个独立 Button。
+        // 旧版整卡 .onTapGesture 包住关闭按钮，点击被整卡手势吞掉（点 × 变成选中标签），关不掉。
+        return VStack(alignment: .leading, spacing: 9) {
+            ZStack(alignment: .topTrailing) {
+                Button {
+                    store.selectTab(tab.id); dismiss()
+                } label: {
+                    snapshotCard(tab, isStart: isStart, isActive: isActive)
+                }
+                .buttonStyle(.plain)
+
+                // 关闭钮：卡片右上角内侧，浅灰半透明圆底 + 灰 ×，点按区域 44x44，
+                // 关闭不退出网格，可连续关多个（照参考图）
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { store.closeTab(tab.id) }
+                } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.45))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.78), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.black.opacity(0.05), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.top, 4)
+                .padding(.trailing, 4)
+                .accessibilityLabel("关闭标签页")
             }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Color(.tertiarySystemGroupedBackground))
 
-            // 卡片体：有页面快照就显示快照（仿 Safari），没有显示首字母
-            ZStack {
-                Color(.secondarySystemGroupedBackground)
-                if let snap = store.tabSnapshots[tab.id] {
-                    Image(uiImage: snap)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    VStack(spacing: 8) {
-                        Text(String((isStart ? "起" : host(of: tab.urlString)).prefix(1)).uppercased())
-                            .font(.system(size: 34, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                        if !isStart {
-                            Text(host(of: tab.urlString))
-                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                .padding(.horizontal, 8)
+            // 卡片下方：favicon + 标题粗体单行省略，左对齐（照参考图）
+            HStack(spacing: 7) {
+                FaviconView(title: displayTitle, urlString: isStart ? "" : tab.urlString, size: 22)
+                Text(displayTitle)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 24)
+        }
+        .contextMenu {
+            Button {
+                store.selectTab(tab.id); dismiss()
+            } label: {
+                Label("打开标签页", systemImage: "square.on.square")
+            }
+            Button(role: .destructive) {
+                withAnimation(.easeInOut(duration: 0.2)) { store.closeTab(tab.id) }
+            } label: {
+                Label("关闭标签页", systemImage: "xmark.square")
+            }
+        }
+    }
+
+    /// 快照卡：页面快照铺满整卡（无卡内标题栏），大圆角，宽高比约 0.62，轻微阴影；
+    /// 没有快照时 favicon + 域名占位，不留空白卡。当前标签只加深一点阴影/描边，不花哨。
+    private func snapshotCard(_ tab: BrowserTab, isStart: Bool, isActive: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        return Color.clear
+            .aspectRatio(0.62, contentMode: .fit)
+            .overlay {
+                GeometryReader { geo in
+                    ZStack(alignment: .top) {
+                        Color.white
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        if let snap = store.tabSnapshots[tab.id] {
+                            // 按卡宽等比放大、顶部对齐，裁掉底部（照 Safari 显示页面顶部，不居中裁切）
+                            let imgH = geo.size.width * snap.size.height / max(snap.size.width, 1)
+                            Image(uiImage: snap)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: max(imgH, geo.size.height))
+                        } else if isStart {
+                            VStack(spacing: 10) {
+                                Image(systemName: "house.fill")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(Color.black.opacity(0.25))
+                                Text("起始页")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        } else {
+                            VStack(spacing: 10) {
+                                FaviconView(title: tab.title.isEmpty ? host(of: tab.urlString) : tab.title,
+                                            urlString: tab.urlString, size: 54)
+                                Text(host(of: tab.urlString))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .padding(.horizontal, 10)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
                         }
                     }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                    .clipped()
                 }
             }
-            .frame(height: 190)
-            .clipped()
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isActive ? Color.accentColor : Color.primary.opacity(0.08),
-                        lineWidth: isActive ? 2.5 : 0.5)
-        )
-        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onTapGesture { store.selectTab(tab.id); dismiss() }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.black.opacity(isActive ? 0.14 : 0.05),
+                                       lineWidth: isActive ? 1 : 0.5))
+            .shadow(color: .black.opacity(isActive ? 0.16 : 0.10),
+                    radius: isActive ? 10 : 7, y: 3)
+            .contentShape(shape)
     }
 
     private func host(of s: String) -> String { URL(string: s)?.host ?? s }

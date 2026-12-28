@@ -93,10 +93,45 @@ final class BrowserStore: NSObject, ObservableObject {
         tabs.append(t); activeTabID = t.id; expandBar(); save()
     }
     func closeTab(_ id: UUID) {
-        webViews[id]?.stopLoading(); webViews[id] = nil; observations[id] = nil
-        tabs.removeAll { $0.id == id }
-        if tabs.isEmpty { tabs = [BrowserTab()] }
-        if activeTabID == id { activeTabID = tabs.last?.id }
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let wasActive = activeTabID == id
+        // 释放该标签的 WebView 与全部关联状态，避免快照/注入记录残留
+        if let w = webViews[id] {
+            w.stopLoading()
+            w.navigationDelegate = nil
+            w.uiDelegate = nil
+        }
+        webViews[id] = nil
+        observations[id] = nil
+        tabSnapshots[id] = nil
+        tabUseOrder.removeAll { $0 == id }
+        fallbackInjectedURL[id] = nil
+        tabs.remove(at: idx)
+        if tabs.isEmpty {
+            // 关闭最后一个：回到起始页（新建空标签），不白屏
+            let t = BrowserTab()
+            tabs = [t]
+            activeTabID = t.id
+        } else if wasActive {
+            // 关闭当前标签：切到相邻标签（优先右侧，关的是最后一个则左侧）
+            activeTabID = tabs[min(idx, tabs.count - 1)].id
+        } else if activeTab == nil {
+            // 防御：选中 ID 失效时回落到第一个，避免无选中标签白屏
+            activeTabID = tabs.first?.id
+        }
+        // 关闭非当前标签时当前页完全不变；关闭当前才重置页面相关状态
+        if wasActive {
+            expandBar()
+            refreshNavState()
+            sniffedVideos = []
+            blobDetected = false
+            sniffStatus = "还没嗅探"
+            loadError = nil
+            failedURLString = nil
+            injectedScriptNames = []
+            scriptMenuCommands = []
+            if let a = activeTabID { touchTab(a) }
+        }
         save()
     }
     func selectTab(_ id: UUID) {

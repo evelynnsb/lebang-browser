@@ -56,6 +56,7 @@ struct ContentView: View {
                 }
                 bottomBar
             }
+            .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
             .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.sniffedVideos.count)
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
@@ -116,14 +117,27 @@ struct ContentView: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: 底部栏
+    // MARK: 底部栏（照抄 iOS 26 Safari：左圆形后退 + 中间胶囊地址栏 + 右圆形标签，悬浮毛玻璃）
     private var bottomBar: some View {
-        VStack(spacing: 0) {
+        HStack(spacing: 10) {
+            if !editingAddress {
+                circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
+                    store.goBack()
+                }
+                .contextMenu {
+                    Button { store.goForward() } label: {
+                        Label("前进", systemImage: "chevron.right")
+                    }.disabled(!store.canGoForward)
+                    Button { showShare = true } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }.disabled(isStartPage)
+                    Button { showLibrary = true } label: {
+                        Label("书签与历史", systemImage: "book")
+                    }
+                }
+            }
             addressCapsule
                 .offset(x: capsuleDragX)
-                .padding(.horizontal, compact ? 110 : 16)
-                .padding(.top, compact ? 6 : 8)
-                .padding(.bottom, compact ? 6 : 4)
                 // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
@@ -139,7 +153,6 @@ struct ContentView: View {
                                 store.captureSnapshot(); showTabs = true
                             } else if abs(v.translation.width) > 60,
                                       abs(v.translation.width) > abs(v.translation.height) {
-                                // 左滑下一个，右滑上一个（和 Safari 一致）
                                 store.switchTab(offset: v.translation.width < 0 ? 1 : -1)
                             }
                         }
@@ -169,22 +182,54 @@ struct ContentView: View {
                         Label("关闭标签页", systemImage: "xmark.square")
                     }
                 }
-            if !compact {
-                toolbar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if editingAddress {
+                Button("取消") { endEditing() }
+                    .font(.system(size: 17))
+                    .fixedSize()
+            } else {
+                circleButton(icon: "square.on.square", disabled: false) {
+                    store.captureSnapshot(); showTabs = true
+                }
+                .contextMenu {
+                    Button { store.newTab() } label: {
+                        Label("新建标签页", systemImage: "plus")
+                    }
+                    Button { showLibrary = true } label: {
+                        Label("书签与历史", systemImage: "book")
+                    }
+                    Button { showShare = true } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }.disabled(isStartPage)
+                }
             }
         }
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: compact)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: editingAddress)
     }
 
+    /// iOS 26 Safari 两侧圆形玻璃按钮（直径 50，收缩时 44）
+    private func circleButton(icon: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: compact ? 16 : 18, weight: .semibold))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.primary)
+                .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .glassCircle()
+    }
+
     private var addressCapsule: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             if editingAddress {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14)).foregroundStyle(.secondary)
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
+                    .padding(.leading, 6)
                 TextField("搜索或输入网站名称", text: $addressText)
                     .font(.system(size: 17))
                     .textInputAutocapitalization(.never)
@@ -199,8 +244,22 @@ struct ContentView: View {
                     }
                 }
             } else {
-                // 左侧页面菜单：油猴 / 小窗 / 收藏（不占工具栏，保持 Safari 五图标）
+                // 左侧蓝色圆形页面菜单（iOS 26 Safari 同款位置）：油猴 / 小窗 / 分享 / 书签等收这里
                 Menu {
+                    Button { store.goForward() } label: {
+                        Label("前进", systemImage: "chevron.right")
+                    }.disabled(!store.canGoForward)
+                    Button { showShare = true } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }.disabled(isStartPage)
+                    Button { store.toggleBookmark() } label: {
+                        Label(store.isBookmarked ? "取消收藏" : "添加书签",
+                              systemImage: store.isBookmarked ? "bookmark.fill" : "bookmark")
+                    }.disabled(isStartPage)
+                    Button { showLibrary = true } label: {
+                        Label("书签与历史", systemImage: "book")
+                    }
+                    Divider()
                     Button { store.collectVideos { showVideos = true } } label: {
                         Label(store.sniffedVideos.isEmpty ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))", systemImage: "play.rectangle.on.rectangle")
                     }
@@ -230,38 +289,31 @@ struct ContentView: View {
                         Label(store.desktopMode ? "请求移动网站" : "请求桌面网站",
                               systemImage: store.desktopMode ? "iphone" : "desktopcomputer")
                     }
-                    Divider()
-                    Button { store.toggleBookmark() } label: {
-                        Label(store.isBookmarked ? "取消收藏" : "添加书签",
-                              systemImage: store.isBookmarked ? "bookmark.fill" : "bookmark")
-                    }
-                    Button { showLibrary = true } label: {
-                        Label("书签与历史", systemImage: "book")
-                    }
                     Button { showDownloads = true } label: {
                         Label(store.downloads.isEmpty ? "下载管理" : "下载管理 (\(store.downloads.count))",
                               systemImage: "arrow.down.circle")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: compact ? 15 : 17))
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "doc.plaintext")
+                        .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: compact ? 32 : 38, height: compact ? 32 : 38)
+                        .background(Color.accentColor, in: Circle())
                 }
-                .disabled(isStartPage && store.bookmarks.isEmpty)
 
-                // 居中锁 + 域名
+                // 居中域名（点按编辑）
                 Button { beginEditing() } label: {
                     HStack(spacing: 4) {
-                        if !isStartPage {
-                            Image(systemName: isSecure ? "lock.fill" : "lock.slash")
-                                .font(.system(size: compact ? 10 : 11))
+                        if !isStartPage && !isSecure {
+                            Image(systemName: "lock.slash")
+                                .font(.system(size: 11))
                         }
                         Text(displayHost)
-                            .font(.system(size: compact ? 13 : 15))
+                            .font(.system(size: compact ? 15 : 17, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isStartPage ? Color.secondary : Color.primary)
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                 }
@@ -273,53 +325,21 @@ struct ContentView: View {
                         if store.isLoading { store.stopLoading() } else { store.reload() }
                     } label: {
                         Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
-                            .font(.system(size: compact ? 13 : 15, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: compact ? 14 : 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    Color.clear.frame(width: 32, height: 32)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: compact ? 34 : 44)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-        .overlay(alignment: .trailing) {
-            if editingAddress {
-                Button("取消") { endEditing() }
-                    .font(.system(size: 17))
-                    .offset(x: 52)
-            }
-        }
-        .padding(.trailing, editingAddress ? 56 : 0)
-    }
-
-    private var toolbar: some View {
-        HStack {
-            toolbarButton("chevron.left", disabled: !store.canGoBack) { store.goBack() }
-            Spacer()
-            toolbarButton("chevron.right", disabled: !store.canGoForward) { store.goForward() }
-            Spacer()
-            toolbarButton("square.and.arrow.up", disabled: isStartPage) { showShare = true }
-            Spacer()
-            toolbarButton("book") { showLibrary = true }
-            Spacer()
-            toolbarButton("square.on.square") { showTabs = true }
-        }
-        .padding(.horizontal, 32)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private func toolbarButton(_ icon: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 21, weight: .regular))
-                .frame(width: 44, height: 36)
-                .contentShape(Rectangle())
-        }
-        .disabled(disabled)
-        .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : Color.accentColor)
+        .padding(.leading, editingAddress ? 12 : 6)
+        .padding(.trailing, 8)
+        .frame(height: compact ? 44 : 50)
+        .glassCapsule()
     }
 
     private var isSecure: Bool {
@@ -348,6 +368,78 @@ struct ContentView: View {
         let text = addressText
         endEditing()
         store.navigate(text)
+    }
+}
+
+// MARK: - 网站图标（仿 Safari：favicon，失败才首字）
+
+/// favicon 内存缓存，按域名存；底层走 URLCache 磁盘缓存，重启后也不用每次重下。
+enum FaviconCache {
+    static let images = NSCache<NSString, UIImage>()
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.urlCache = URLCache(memoryCapacity: 8 << 20, diskCapacity: 32 << 20)
+        cfg.timeoutIntervalForRequest = 6
+        return URLSession(configuration: cfg)
+    }()
+
+    /// 依次尝试：apple-touch-icon（高清，Safari 同款来源）→ /favicon.ico → Google favicon 服务。
+    static func load(host: String) async -> UIImage? {
+        if let hit = images.object(forKey: host as NSString) { return hit }
+        let candidates = [
+            "https://\(host)/apple-touch-icon.png",
+            "https://\(host)/favicon.ico",
+            "https://www.google.com/s2/favicons?domain=\(host)&sz=128",
+            "https://icons.duckduckgo.com/ip3/\(host).ico",
+        ]
+        for s in candidates {
+            guard let url = URL(string: s) else { continue }
+            var req = URLRequest(url: url)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                         forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
+                  let img = UIImage(data: data), img.size.width >= 16
+            else { continue }
+            images.setObject(img, forKey: host as NSString)
+            return img
+        }
+        return nil
+    }
+}
+
+struct FaviconView: View {
+    let title: String
+    let urlString: String
+    var size: CGFloat = 60
+    @State private var image: UIImage?
+
+    private var host: String { URL(string: urlString)?.host ?? "" }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+                .frame(width: size, height: size)
+                .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.8, height: size * 0.8)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                Text(String(title.prefix(1)).uppercased())
+                    .font(.system(size: size * 0.43, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task(id: host) {
+            guard !host.isEmpty else { return }
+            image = FaviconCache.images.object(forKey: host as NSString)
+            if image == nil { image = await FaviconCache.load(host: host) }
+        }
     }
 }
 
@@ -383,28 +475,20 @@ struct StartPageView: View {
                 }
                 Spacer(minLength: 40)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 24)
+            .padding(.horizontal, 24)
+            .padding(.top, 32)
         }
         .background(Color(.systemGroupedBackground))
     }
 
     private func section(title: String, items: [(String, String)]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(title).font(.title3.bold())
+            Text(title).font(.system(size: 22, weight: .bold))
             LazyVGrid(columns: columns, spacing: 20) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     Button { open(item.1) } label: {
                         VStack(spacing: 6) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color(.secondarySystemGroupedBackground))
-                                    .frame(width: 60, height: 60)
-                                    .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
-                                Text(String(item.0.prefix(1)).uppercased())
-                                    .font(.system(size: 26, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                            }
+                            FaviconView(title: item.0, urlString: item.1, size: 64)
                             Text(item.0)
                                 .font(.caption).foregroundStyle(.primary)
                                 .lineLimit(1).truncationMode(.tail)
@@ -579,9 +663,12 @@ struct LibraryView: View {
         Button {
             store.navigate(url); dismiss()
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title.isEmpty ? url : title).foregroundStyle(.primary).lineLimit(1)
-                Text(url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            HStack(spacing: 12) {
+                FaviconView(title: title.isEmpty ? url : title, urlString: url, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title.isEmpty ? url : title).foregroundStyle(.primary).lineLimit(1)
+                    Text(url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
         }
     }
@@ -738,4 +825,27 @@ struct DownloadsView: View {
 struct ShareURL: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
+}
+
+
+// MARK: - iOS 26 Liquid Glass（低版本回退毛玻璃）
+extension View {
+    @ViewBuilder func glassCapsule() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            self.background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+        }
+    }
+    @ViewBuilder func glassCircle() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            self.background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+        }
+    }
 }

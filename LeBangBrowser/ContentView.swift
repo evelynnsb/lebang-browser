@@ -35,10 +35,27 @@ struct ContentView: View {
                         loadErrorView(err)
                     }
                 }
+                if !store.sniffedVideos.isEmpty && !isStartPage {
+                    HStack {
+                        Spacer()
+                        Button { store.collectVideos { showVideos = true } } label: {
+                            Label("小窗播放 (\(store.sniffedVideos.count))",
+                                  systemImage: "play.rectangle.on.rectangle.fill")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 14).padding(.vertical, 9)
+                                .background(Color.accentColor, in: Capsule())
+                                .foregroundStyle(.white)
+                                .shadow(radius: 6, y: 2)
+                        }
+                    }
+                    .padding(.trailing, 14).padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 bottomBar
             }
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.sniffedVideos.count)
             ForEach(store.floatingWindows) { w in
-                FloatingPlayerView(window: w)
+                FloatingPlayerView(window: w).zIndex(100)
             }
         }
         .sheet(isPresented: $showTabs) {
@@ -52,21 +69,10 @@ struct ContentView: View {
                 ShareSheet(items: [u])
             }
         }
-        .confirmationDialog("嗅探到的视频", isPresented: $showVideos, titleVisibility: .visible) {
-            ForEach(store.sniffedVideos, id: \.self) { src in
-                Button(shortName(src)) {
-                    store.openFloating(urlString: src, title: store.activeTab?.title ?? "视频")
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(store.sniffedVideos.isEmpty ? "没嗅探到可直链的视频（blob 加密流不支持）。先点播放再试。" : "点一个弹出小窗，可多选多次开多个小窗同时播。")
+        .sheet(isPresented: $showVideos) {
+            VideoSniffSheet().environmentObject(store)
+                .presentationDetents([.medium, .large])
         }
-    }
-
-    private func shortName(_ s: String) -> String {
-        let host = URL(string: s)?.host ?? s
-        return "\(host) · \(s.suffix(28))"
     }
 
     private func loadErrorView(_ err: String) -> some View {
@@ -137,7 +143,7 @@ struct ContentView: View {
                 // 左侧页面菜单：油猴 / 小窗 / 收藏（不占工具栏，保持 Safari 五图标）
                 Menu {
                     Button { store.collectVideos { showVideos = true } } label: {
-                        Label("小窗播放", systemImage: "play.rectangle.on.rectangle")
+                        Label(store.sniffedVideos.isEmpty ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))", systemImage: "play.rectangle.on.rectangle")
                     }
                     Button { showScripts = true } label: {
                         Label("油猴脚本", systemImage: "puzzlepiece.extension")
@@ -465,6 +471,70 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title.isEmpty ? url : title).foregroundStyle(.primary).lineLimit(1)
                 Text(url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+// MARK: - 嗅探到的视频列表
+struct VideoSniffSheet: View {
+    @EnvironmentObject var store: BrowserStore
+    @Environment(\.dismiss) var dismiss
+    var body: some View {
+        NavigationStack {
+            Group {
+                if store.sniffedVideos.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.largeTitle).foregroundStyle(.secondary)
+                        Text(store.sniffStatus)
+                            .font(.subheadline).multilineTextAlignment(.center)
+                        Text("直播站是 blob 流也没关系：先点页面播放，等画面出来，本页会自动拦截到 m3u8 直链。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重新嗅探") { store.collectVideos {} }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(24)
+                } else {
+                    List {
+                        Section {
+                            ForEach(store.sniffedVideos) { v in
+                                Button {
+                                    store.openFloating(v)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(v.kind.uppercased())
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6).padding(.vertical, 3)
+                                            .background(v.kind == "m3u8" ? Color.red : Color.blue,
+                                                        in: RoundedRectangle(cornerRadius: 5))
+                                            .foregroundStyle(.white)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(URL(string: v.urlString)?.host ?? v.urlString)
+                                                .font(.subheadline).foregroundStyle(.primary).lineLimit(1)
+                                            Text(v.urlString)
+                                                .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "play.rectangle.on.rectangle")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text(store.sniffStatus)
+                        } footer: {
+                            Text("点一个弹出小窗；再点底部「小窗播放」可继续开，多个小窗同时播放。")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("小窗播放")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
         }
     }

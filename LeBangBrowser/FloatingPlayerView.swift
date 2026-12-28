@@ -39,6 +39,18 @@ struct FloatingPlayerView: View {
                     .background(Color.black)
                     .onTapGesture { store.bringToFront(window.id) }
 
+                    if let err = window.errorMessage {
+                        Text(err)
+                            .font(.caption).foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black.opacity(0.75))
+                    } else if !window.isReady {
+                        ProgressView().tint(.white)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+
                     HStack(spacing: 14) {
                         Button { window.togglePlay() } label: {
                             Image(systemName: window.isPlaying ? "pause.fill" : "play.fill")

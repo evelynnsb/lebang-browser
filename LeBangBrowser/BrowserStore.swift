@@ -15,7 +15,9 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var canGoForward = false
     @Published var isLoading = false
     @Published var progress: Double = 0
-    @Published var sniffedVideos: [String] = []
+    @Published var sniffedVideos: [SniffedVideo] = []
+    @Published var sniffStatus: String = "还没嗅探"
+    @Published var blobDetected = false
     @Published var loadError: String?
     @Published var barCompact = false
     static let startPageURL = "about:home"
@@ -212,44 +214,141 @@ final class BrowserStore: NSObject, ObservableObject {
     window.GM_log = function(){ console.log.apply(console, arguments); };
     """
 
+    /// MSE/blob 直播（如 JRKAN）的 video.src 是 blob:，拿不到直链；
+    /// 必须在 documentStart 拦截 fetch/XHR，记录页面请求的 .m3u8/.mp4 直链上报。
     static let snifferJS = """
     (function(){
       if (window.__lebangSniffer) return; window.__lebangSniffer = true;
-      function report(v){
-        var src = v.currentSrc || v.src || '';
-        if (!src) { var s = v.querySelector('source'); if (s) src = s.src || ''; }
-        if (src && src.indexOf('blob:') !== 0) {
-          try { window.webkit.messageHandlers.lebang.postMessage({type:'video', src:src, title:document.title}); } catch(e){}
-        }
+      var seen = {};
+      function kindOf(u){
+        var x = u.split('?')[0].split('#')[0].toLowerCase();
+        if (/\.m3u8$/.test(x)) return 'm3u8';
+        if (/\.(mp4|m4v|mov)$/.test(x)) return 'mp4';
+        return null;
       }
-      document.addEventListener('play', function(e){ if (e.target && e.target.tagName==='VIDEO') report(e.target); }, true);
-      window.__lebangCollectVideos = function(){
-        var out = [];
-        document.querySelectorAll('video').forEach(function(v){
-          var src = v.currentSrc || v.src || '';
-          if (!src) { var s=v.querySelector('source'); if(s) src=s.src||''; }
-          if (src && src.indexOf('blob:')!==0) out.push(src);
+      function report(raw){
+        try {
+          if (!raw || typeof raw !== 'string') return;
+          if (raw.indexOf('blob:') === 0) {
+            window.webkit.messageHandlers.lebang.postMessage({type:'blob', page:location.href});
+            return;
+          }
+          var abs = new URL(raw, location.href).href;
+          var kind = kindOf(abs);
+          if (!kind || seen[abs]) return;
+          seen[abs] = 1;
+          window.webkit.messageHandlers.lebang.postMessage(
+            {type:'video', src:abs, kind:kind, page:location.href, title:document.title || ''});
+        } catch(e){}
+      }
+      // 1) fetch 拦截
+      var origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = function(input, init){
+          try { report(typeof input === 'string' ? input : (input && input.url)); } catch(e){}
+          return origFetch.apply(this, arguments);
+        };
+      }
+      // 2) XMLHttpRequest 拦截（hls.js / flv.js 大多走 XHR 拉 m3u8）
+      var origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url){
+        try { report(url); } catch(e){}
+        return origOpen.apply(this, arguments);
+      };
+      // 3) video/source 的 src 赋值
+      try {
+        var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+        if (desc && desc.set) {
+          Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+            get: desc.get,
+            set: function(v){ report(v); return desc.set.call(this, v); },
+            configurable: true, enumerable: desc.enumerable
+          });
+        }
+      } catch(e){}
+      // 4) MediaSource 出现 = MSE blob 流，提示已进入拦截模式
+      try {
+        var OrigMS = window.MediaSource;
+        if (OrigMS) {
+          window.MediaSource = function(){
+            try { window.webkit.messageHandlers.lebang.postMessage({type:'blob', page:location.href}); } catch(e){}
+            return new OrigMS();
+          };
+          window.MediaSource.isTypeSupported = OrigMS.isTypeSupported;
+          window.MediaSource.prototype = OrigMS.prototype;
+        }
+      } catch(e){}
+      // 5) Performance 资源记录兜底（拦截漏掉的、注入前已请求的）
+      function scanPerformance(){
+        try {
+          performance.getEntriesByType('resource').forEach(function(e){ report(e.name); });
+        } catch(e){}
+      }
+      try {
+        var po = new PerformanceObserver(function(list){
+          list.getEntries().forEach(function(e){ report(e.name); });
         });
-        try { window.webkit.messageHandlers.lebang.postMessage({type:'videos', list:out, title:document.title}); } catch(e){}
-        return out.length;
+        po.observe({type:'resource', buffered:true});
+      } catch(e){}
+      // 6) video 元素本身（直链型站点）
+      function reportVideo(v){
+        report(v.currentSrc || v.src || '');
+        var s = v.querySelector && v.querySelector('source');
+        if (s) report(s.src || '');
+      }
+      document.addEventListener('play', function(e){
+        if (e.target && e.target.tagName === 'VIDEO') { reportVideo(e.target); scanPerformance(); }
+      }, true);
+      document.addEventListener('loadedmetadata', function(e){
+        if (e.target && e.target.tagName === 'VIDEO') reportVideo(e.target);
+      }, true);
+      window.__lebangCollectVideos = function(){
+        document.querySelectorAll('video').forEach(reportVideo);
+        scanPerformance();
+        return Object.keys(seen).length;
       };
     })();
     """
 
+
     func collectVideos(completion: @escaping () -> Void) {
-        sniffedVideos = []
-        activeWebView?.evaluateJavaScript("window.__lebangCollectVideos && window.__lebangCollectVideos()") { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { completion() }
+        sniffStatus = "嗅探中…"
+        guard let w = activeWebView else { sniffStatus = "当前没有网页"; completion(); return }
+        w.evaluateJavaScript("window.__lebangCollectVideos && window.__lebangCollectVideos()") { [weak self] _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                guard let self else { completion(); return }
+                let n = self.sniffedVideos.count
+                self.sniffStatus = n > 0 ? "嗅探到 \(n) 个视频" :
+                    (self.blobDetected ? "检测到 blob 直播流，但还没拦截到 m3u8，先点播放等几秒再试"
+                                       : "没嗅探到视频，先点页面里的播放按钮，等画面出来再点小窗")
+                completion()
+            }
         }
     }
 
+    func addSniffed(_ v: SniffedVideo) {
+        guard !sniffedVideos.contains(where: { $0.urlString == v.urlString }) else { return }
+        sniffedVideos.append(v)
+        sniffedVideos.sort { $0.priority < $1.priority }
+        sniffStatus = "嗅探到 \(sniffedVideos.count) 个视频"
+    }
+
     // MARK: - Floating windows
-    func openFloating(urlString: String, title: String) {
-        guard let url = URL(string: urlString) else { return }
+    func openFloating(_ video: SniffedVideo) {
+        guard let url = URL(string: video.urlString) else { return }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
-        floatingWindows.append(FloatingWindow(url: url, title: title.isEmpty ? (url.host ?? "视频") : title,
-                                              index: floatingWindows.count))
+        var headers = ["User-Agent": Self.safariUserAgent]
+        let referer = video.pageURL.isEmpty ? (activeTab?.urlString ?? "") : video.pageURL
+        if referer.hasPrefix("http") {
+            headers["Referer"] = referer
+            if let u = URL(string: referer), let scheme = u.scheme, let host = u.host {
+                headers["Origin"] = "\(scheme)://\(host)"
+            }
+        }
+        let title = video.title.isEmpty ? (activeTab?.title ?? url.host ?? "视频") : video.title
+        floatingWindows.append(FloatingWindow(url: url, title: title,
+                                              index: floatingWindows.count, headers: headers))
     }
     func closeFloating(_ id: UUID) {
         floatingWindows.first { $0.id == id }?.close()
@@ -342,7 +441,10 @@ extension BrowserStore: WKNavigationDelegate {
 
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in
-            if webView === self.activeWebView { self.loadError = nil; self.failedURLString = nil }
+            if webView === self.activeWebView {
+                self.loadError = nil; self.failedURLString = nil
+                self.sniffedVideos = []; self.blobDetected = false; self.sniffStatus = "还没嗅探"
+            }
         }
     }
 
@@ -464,10 +566,14 @@ extension BrowserStore: WKScriptMessageHandler {
     nonisolated func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         Task { @MainActor in
-            if type == "video", let src = body["src"] as? String, !self.sniffedVideos.contains(src) {
-                self.sniffedVideos.append(src)
-            } else if type == "videos", let list = body["list"] as? [String] {
-                for s in list where !self.sniffedVideos.contains(s) { self.sniffedVideos.append(s) }
+            if type == "video", let src = body["src"] as? String {
+                self.addSniffed(SniffedVideo(
+                    urlString: src,
+                    kind: body["kind"] as? String ?? "video",
+                    pageURL: body["page"] as? String ?? "",
+                    title: body["title"] as? String ?? ""))
+            } else if type == "blob" {
+                self.blobDetected = true
             }
         }
     }

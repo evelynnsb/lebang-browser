@@ -28,6 +28,7 @@ targets:
           NSAllowsArbitraryLoads: true
           NSAllowsArbitraryLoadsInWebContent: true
           NSAllowsLocalNetworking: true
+        NSPhotoLibraryUsageDescription: 用于选择起始页背景图片
         UIBackgroundModes:
           - audio
     settings:

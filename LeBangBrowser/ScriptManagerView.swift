@@ -8,6 +8,22 @@ struct ScriptManagerView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("当前页") {
+                    Text(store.currentPageURLString.isEmpty ? "起始页" : store.currentPageURLString)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Label("匹配 \(store.scriptsMatchingCurrentPage.count) 个，已注入 \(store.injectedScriptNames.count) 个",
+                          systemImage: store.injectedScriptNames.isEmpty
+                              ? "puzzlepiece.extension" : "checkmark.circle.fill")
+                        .foregroundStyle(store.injectedScriptNames.isEmpty ? Color.secondary : Color.green)
+                    if !store.injectedScriptNames.isEmpty {
+                        Text(store.injectedScriptNames.joined(separator: "、"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let err = store.lastScriptError {
+                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
                 if store.scripts.isEmpty {
                     Text("还没有脚本。在 GreasyFork 等网站点「安装此脚本」会自动弹出安装确认；也可以点右上角 + 手动粘贴。")
                         .foregroundStyle(.secondary)
@@ -18,6 +34,14 @@ struct ScriptManagerView: View {
                             Text(s.name).lineLimit(1)
                             Text(s.matches.isEmpty ? "*://*/*" : s.matches.joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(store.scriptStatusText(s))
+                                    .foregroundStyle(store.injectedScriptNames.contains(s.name)
+                                        ? Color.green : Color.secondary)
+                                Text(s.runAtDocumentStart ? "document-start" : "document-end")
+                                if !s.requires.isEmpty { Text("@require×\(s.requires.count)") }
+                            }
+                            .font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Toggle("", isOn: Binding(
@@ -77,8 +101,7 @@ struct ScriptEditorView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
-                            store.upsertScript(script)
-                            store.reload()
+                            store.upsertScript(script)   // 内部已刷新当前页
                             dismiss()
                         }
                     }

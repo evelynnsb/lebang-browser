@@ -326,7 +326,10 @@ struct ContentView: View {
                         Label(store.sniffedVideos.isEmpty ? "小窗播放" : "小窗播放 (\(store.sniffedVideos.count))", systemImage: "play.rectangle.on.rectangle")
                     }
                     Button { showScripts = true } label: {
-                        Label("油猴脚本", systemImage: "puzzlepiece.extension")
+                        Label(store.injectedScriptNames.isEmpty
+                                ? "油猴脚本（本页未注入）"
+                                : "油猴脚本（本页已注入 \(store.injectedScriptNames.count) 个）",
+                              systemImage: "puzzlepiece.extension")
                     }
                     if !store.scriptMenuCommands.isEmpty {
                         Menu {

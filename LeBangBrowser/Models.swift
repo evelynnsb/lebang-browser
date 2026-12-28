@@ -49,7 +49,13 @@ struct UserScript: Identifiable, Codable, Equatable {
     var sourceURLString: String? = nil
 
     var matches: [String] { Self.metaValues(code, key: "match") + Self.metaValues(code, key: "include") }
-    var excludes: [String] { Self.metaValues(code, key: "exclude") + Self.metaValues(code, key: "exclude-match") }
+    /// @match 与 @include 语义不同（前者 Chrome 匹配模式，后者整串 glob），分开取
+    var matchPatterns: [String] { Self.metaValues(code, key: "match") }
+    var includePatterns: [String] { Self.metaValues(code, key: "include") }
+    var excludeMatchPatterns: [String] { Self.metaValues(code, key: "exclude-match") }
+    var excludePatterns: [String] { Self.metaValues(code, key: "exclude") }
+    var excludes: [String] { excludePatterns + excludeMatchPatterns }
+    var requires: [String] { Self.metaValues(code, key: "require") }
     var grants: [String] { Self.metaValues(code, key: "grant") }
     var version: String { Self.metaValues(code, key: "version").first ?? "" }
     var scriptDescription: String { Self.metaValues(code, key: "description").first ?? "" }
@@ -68,11 +74,27 @@ struct UserScript: Identifiable, Codable, Equatable {
     }
     static func metaValues(_ code: String, key: String) -> [String] {
         metaBlock(code).components(separatedBy: .newlines).compactMap { line in
-            let t = line.trimmingCharacters(in: .whitespaces)
-            // 兼容 // @name:zh-CN 这种本地化键：只取无后缀的
-            guard t.hasPrefix("// @\(key) ") || t.hasPrefix("// @\(key)\t") || t == "// @\(key)" else { return nil }
-            return String(t.dropFirst(4 + key.count)).trimmingCharacters(in: .whitespaces)
+            // 宽容解析：//@match、//  @match、// @match\t 都认；
+            // // @name:zh-CN 本地化键不认（键后必须是空白或行尾）
+            var t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("//") else { return nil }
+            t = String(t.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("@\(key)") else { return nil }
+            let rest = t.dropFirst(1 + key.count)
+            guard rest.isEmpty || rest.first!.isWhitespace else { return nil }
+            let value = rest.trimmingCharacters(in: .whitespaces)
+            return value.isEmpty ? nil : value
         }
+    }
+    /// 脚本是否作用于某 URL（Swift 侧判定，与注入 JS 的正则保持同一语义）
+    func applies(to urlString: String) -> Bool {
+        guard urlString.hasPrefix("http") else { return false }
+        if excludeMatchPatterns.contains(where: { matchPattern($0, matches: urlString) }) { return false }
+        if excludePatterns.contains(where: { globMatch($0, urlString) }) { return false }
+        if matchPatterns.isEmpty && includePatterns.isEmpty { return true }
+        if matchPatterns.contains(where: { matchPattern($0, matches: urlString) }) { return true }
+        if includePatterns.contains(where: { globMatch($0, urlString) }) { return true }
+        return false
     }
     static func parsedName(_ code: String) -> String? { metaValues(code, key: "name").first }
     static func isUserScriptCode(_ code: String) -> Bool {
@@ -103,7 +125,7 @@ struct ScriptMenuCommand: Identifiable, Equatable {
     var scriptName: String
 }
 
-/// glob (*://*.example.com/*) 转正则字符串
+/// glob 转正则字符串（@include/@exclude 整串匹配用）
 func globToRegex(_ glob: String) -> String {
     var out = "^"
     for ch in glob {
@@ -114,6 +136,54 @@ func globToRegex(_ glob: String) -> String {
         }
     }
     return out + "$"
+}
+
+func globMatch(_ glob: String, _ s: String) -> Bool {
+    s.range(of: globToRegex(glob), options: .regularExpression) != nil
+}
+
+/// Chrome @match 模式转正则：*://*.example.com/*
+/// 旧实现直接 glob 转正则，*.example.com 不匹配主域名 example.com，
+/// * 只匹配 http/https 也不处理——很多脚本因此永远不注入。
+/// 这里按 Chrome 规范：scheme 的 * = http|https；host 的 *.domain
+/// 同时匹配 domain 本身和任意子域名；path 部分 glob。
+func matchPatternToRegex(_ pattern: String) -> String {
+    var rest = pattern.trimmingCharacters(in: .whitespaces)
+    if rest == "<all_urls>" { return "^https?://.*" }
+    var scheme = "*"
+    if let r = rest.range(of: "://") {
+        scheme = String(rest[..<r.lowerBound]).lowercased()
+        rest = String(rest[r.upperBound...])
+    }
+    var host = rest
+    var path = "/*"
+    if let slash = rest.firstIndex(of: "/") {
+        host = String(rest[..<slash])
+        path = String(rest[slash...])
+    }
+    host = host.lowercased()
+    if let colon = host.lastIndex(of: ":"), !host.hasSuffix("]") {
+        host = String(host[..<colon])
+    }
+    let schemeRe = scheme == "*" ? "https?" : NSRegularExpression.escapedPattern(for: scheme)
+    let hostRe: String
+    if host == "*" || host.isEmpty {
+        hostRe = "[^/]+"
+    } else if host.hasPrefix("*.") {
+        let domain = NSRegularExpression.escapedPattern(for: String(host.dropFirst(2)))
+        hostRe = "(?:[^/]+\\.)?\(domain)"
+    } else if host.contains("*") {
+        hostRe = host.map { $0 == "*" ? "[^/]*" : NSRegularExpression.escapedPattern(for: String($0)) }.joined()
+    } else {
+        hostRe = NSRegularExpression.escapedPattern(for: host)
+    }
+    let pathRe = path.map { $0 == "*" ? ".*" : NSRegularExpression.escapedPattern(for: String($0)) }.joined()
+    return "^\(schemeRe)://\(hostRe)(?::[0-9]+)?\(pathRe)$"
+}
+
+func matchPattern(_ pattern: String, matches urlString: String) -> Bool {
+    urlString.range(of: matchPatternToRegex(pattern),
+                    options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 struct DownloadItem: Identifiable, Equatable {

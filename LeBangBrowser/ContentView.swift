@@ -22,6 +22,16 @@ struct ContentView: View {
     private var compact: Bool { store.barCompact && !editingAddress }
     /// 真正缩小成小胶囊的状态（起始页不缩小，仍完整底栏）
     private var barShrunk: Bool { compact && !isStartPage }
+    /// 底部安全区高度（home indicator 区，iPhone 约 34pt，无刘海机型为 0）
+    private var bottomSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets.bottom ?? 0
+    }
+    /// 小胶囊视觉下沉量：沉入 home indicator 区，胶囊底边贴近物理底边（留 5pt）。
+    /// 只偏移视觉，命中区用反向偏移的透明层留在安全区内（见 addressCapsule）。
+    private var shrinkDrop: CGFloat { max(0, bottomSafeInset - 5) }
 
     var body: some View {
         // 布局原则（第二次底栏全坏后定版，不再改根布局）：
@@ -52,6 +62,10 @@ struct ContentView: View {
                 }
             }
             .background(isStartPage ? Color(.systemGroupedBackground) : Color(.systemBackground))
+            // 页面延伸到底栏下方：透明毛玻璃底栏能透出网页内容（仿 Safari）。
+            // 只忽略 container 底部安全区，键盘安全区不受影响；底栏本身仍由
+            // safeAreaInset 承载、命中区在安全区内，不重蹈全失效覆辙。
+            .ignoresSafeArea(.container, edges: .bottom)
 
             ForEach(store.floatingWindows) { w in
                 FloatingPlayerView(window: w).zIndex(100)
@@ -92,8 +106,8 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                         }
                         .padding(.trailing, 14).padding(.bottom, 8)
-                        // 缩小成小胶囊后按钮跟随下移贴近胶囊（只偏移视觉，不改 inset 高度）
-                        .offset(y: barShrunk ? 20 : 0)
+                        // 缩小成小胶囊后按钮跟随下移贴近已沉底的胶囊（只偏移视觉，不改 inset 高度）
+                        .offset(y: barShrunk ? 38 : 0)
                         .transition(.opacity)
                     }
                     bottomBar
@@ -238,9 +252,11 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, barShrunk ? 0 : 16)
-        // 完整栏底部留 4；小胶囊沉到容器最底（仍在安全区内）
-        .padding(.bottom, barShrunk ? 0 : 4)
+        .padding(.bottom, 0)
         .frame(height: 60, alignment: .bottom)
+        // 完整栏视觉再下沉 6pt 贴近底部（按钮底边仍在安全区内大半，可点优先）；
+        // 小胶囊的下沉在 addressCapsule 内单独做（沉到物理底边附近）
+        .offset(y: (barShrunk || editingAddress) ? 0 : 6)
         .animation(.spring(response: 0.42, dampingFraction: 0.86), value: barShrunk)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
@@ -311,6 +327,7 @@ struct ContentView: View {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(disabled ? Color.primary.opacity(0.45) : Color.primary)
+                .shadow(color: Color(.systemBackground).opacity(0.65), radius: 2)
                 .frame(width: 50, height: 50)
                 .contentShape(Circle())
         }
@@ -439,6 +456,8 @@ struct ContentView: View {
                             .truncationMode(.middle)
                     }
                     .foregroundStyle(isStartPage ? Color.secondary : Color.primary)
+                    // 透明底栏上文字淡光晕，深色网页上也看得清
+                    .shadow(color: Color(.systemBackground).opacity(0.65), radius: 2)
                     // 缩小时域名宽度封顶 150，胶囊只包住域名；完整栏撑满
                     .frame(maxWidth: barShrunk ? 150 : .infinity)
                     .contentShape(Rectangle())
@@ -479,10 +498,8 @@ struct ContentView: View {
         .padding(.trailing, barShrunk ? 12 : 8)
         .frame(height: barShrunk ? 34 : 50)
         .glassCapsule()
-        .opacity(barShrunk ? 0.95 : 1)
         // 缩小时宽度只包住内容（域名），完整栏横向撑满
         .fixedSize(horizontal: barShrunk, vertical: false)
-        // 视觉 34 高贴底，命中区扩到 44 高（向上扩，不进 home 手势区）
         .frame(height: barShrunk ? 44 : 50, alignment: .bottom)
         .contentShape(Capsule())
         .onTapGesture {
@@ -490,6 +507,23 @@ struct ContentView: View {
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
             }
         }
+        // 缩小命中层：透明、56pt 高，反向偏移留在安全区内。
+        // 视觉胶囊下沉到物理底边附近后，最底部触摸可能被 home 手势截走，
+        // 点按恢复/上滑/横滑靠这层在安全区内的上半部分触发。
+        .overlay {
+            if barShrunk {
+                Color.clear
+                    .frame(height: 56)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+                    }
+                    .offset(y: -shrinkDrop)
+            }
+        }
+        // 小胶囊视觉吸到屏幕最下方：下沉 shrinkDrop，底边距物理底边约 5pt；
+        // 形变动画中同步下沉/回升（bottomBar 的 animation(value: barShrunk) 驱动）
+        .offset(y: barShrunk ? shrinkDrop : 0)
     }
 
     private var isSecure: Bool {
@@ -1378,21 +1412,21 @@ struct ShareURL: Identifiable {
 }
 
 
-// MARK: - 胶囊/圆形毛玻璃（纯材质背景，不用 glassEffect：
+// MARK: - 胶囊/圆形透明毛玻璃（纯材质背景，不用 glassEffect：
 // glassEffect 挂在含按钮/Menu/手势的容器上是底栏失效的嫌疑项之一，
 // 优先保证能点，视觉用 ultraThinMaterial 近似）
 extension View {
-    // 近实底代替 ultraThinMaterial：毛玻璃要对底下滚动的网页做实时背景模糊，
-    // 是底栏拖帧的大头；0.94 不透明度视觉接近，合成便宜得多。阴影半径也收小。
+    // 用户明确要求底栏透明：ultraThinMaterial 透出底下网页（页面已延伸到底栏下方）。
+    // 描边略加强保证轮廓，阴影保持小；文字/图标另加淡光晕保证深浅网页上可读。
     func glassCapsule() -> some View {
-        self.background(Color(.systemBackground).opacity(0.94), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        self.background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
     }
     func glassCircle() -> some View {
-        self.background(Color(.systemBackground).opacity(0.94), in: Circle())
-            .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        self.background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.10), radius: 5, y: 2)
     }
 }
 

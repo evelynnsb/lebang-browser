@@ -4,6 +4,7 @@ import AVFoundation
 import UIKit
 import UserNotifications
 import CryptoKit
+import zlib
 
 /// 网页当前播放视频信息（嗅探 JS 回报，主框架与跨域 iframe 都报）
 struct PlayingVideoInfo {
@@ -801,6 +802,122 @@ final class BrowserStore: NSObject, ObservableObject {
         if let i = scripts.firstIndex(where: { $0.id == s.id }) { scripts[i] = s } else { scripts.append(s) }
         ensureRequires(for: s)
         reinstallAllScripts(reloadActive: true)
+    }
+
+    // MARK: - 脚本文件导入（.user.js / .js / Chrome 插件 .zip/.crx）
+    /// 从文件导入：油猴脚本直接装；Chrome 插件解析 manifest 的 content_scripts 转成油猴脚本注入
+    /// （只支持 content script 型插件，background/popup/chrome.* API 不支持）
+    func importScriptFile(_ url: URL) -> String {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return "读不到文件" }
+        let name = url.lastPathComponent.lowercased()
+        if name.hasSuffix(".js") {
+            guard let code = String(data: data, encoding: .utf8), !code.isEmpty else { return "不是文本脚本" }
+            var script = UserScript(code: code)
+            if UserScript.parsedName(code) == nil {
+                script.name = url.deletingPathExtension().lastPathComponent
+                script.code = "// ==UserScript==\n// @name \(script.name)\n// @match *://*/*\n// ==/UserScript==\n" + code
+            }
+            upsertScript(script)
+            return "已导入脚本「\(script.name)」"
+        }
+        if name.hasSuffix(".zip") || name.hasSuffix(".crx") {
+            guard let files = Self.unzip(data) else { return "压缩包解不开" }
+            // manifest 可能在根目录或子文件夹
+            guard let mKey = files.keys.first(where: { $0.hasSuffix("manifest.json") }),
+                  let manifest = try? JSONSerialization.jsonObject(with: files[mKey]!) as? [String: Any]
+            else { return "包里没有 manifest.json，不是 Chrome 插件" }
+            let base = String(mKey.dropLast("manifest.json".count))
+            let extName = (manifest["name"] as? String) ?? url.deletingPathExtension().lastPathComponent
+            guard let contents = manifest["content_scripts"] as? [[String: Any]], !contents.isEmpty
+            else { return "「\(extName)」没有 content script，这类插件暂不支持" }
+            var installed = 0
+            for (idx, cs) in contents.enumerated() {
+                let matches = (cs["matches"] as? [String]) ?? ["*://*/*"]
+                let runAt = (cs["run_at"] as? String) ?? "document_idle"
+                let jsFiles = (cs["js"] as? [String]) ?? []
+                let cssFiles = (cs["css"] as? [String]) ?? []
+                var body = ""
+                for f in cssFiles {
+                    if let d = files[base + f] ?? files[f], let css = String(data: d, encoding: .utf8) {
+                        body += "GM_addStyle(\(Self.jsString(css)));\n"
+                    }
+                }
+                for f in jsFiles {
+                    if let d = files[base + f] ?? files[f], let js = String(data: d, encoding: .utf8) {
+                        body += js + "\n;\n"
+                    }
+                }
+                if body.isEmpty { continue }
+                let header = "// ==UserScript==\n// @name \(extName)\(contents.count > 1 ? " (\(idx + 1))" : "")\n"
+                    + matches.map { "// @match \($0)\n" }.joined()
+                    + "// @run-at \(runAt.replacingOccurrences(of: "_", with: "-"))\n// ==/UserScript==\n"
+                upsertScript(UserScript(code: header + body))
+                installed += 1
+            }
+            return installed > 0 ? "已导入插件「\(extName)」（\(installed) 个 content script）"
+                                 : "插件里没找到可注入的 JS/CSS"
+        }
+        return "只支持 .user.js / .js / .zip / .crx"
+    }
+    private static func jsString(_ s: String) -> String {
+        let d = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data()
+        let arr = String(data: d, encoding: .utf8) ?? "[\"\"]"
+        return String(arr.dropFirst().dropLast())
+    }
+    /// 最小 zip 解包（stored + deflate），.crx 先跳过文件头找 PK
+    private static func unzip(_ data: Data) -> [String: Data]? {
+        var bytes = [UInt8](data)
+        if bytes.count > 4, !(bytes[0] == 0x50 && bytes[1] == 0x4B) {
+            guard let i = (0..<min(bytes.count - 4, 4096)).first(where: {
+                bytes[$0] == 0x50 && bytes[$0 + 1] == 0x4B && bytes[$0 + 2] == 0x03 && bytes[$0 + 3] == 0x04
+            }) else { return nil }
+            bytes = Array(bytes[i...])
+        }
+        func u16(_ o: Int) -> Int { Int(bytes[o]) | Int(bytes[o + 1]) << 8 }
+        func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
+        var out: [String: Data] = [:]
+        var o = 0
+        while o + 30 <= bytes.count, bytes[o] == 0x50, bytes[o + 1] == 0x4B,
+              bytes[o + 2] == 0x03, bytes[o + 3] == 0x04 {
+            let method = u16(o + 8)
+            let compSize = u32(o + 18)
+            let nameLen = u16(o + 26), extraLen = u16(o + 28)
+            let nameStart = o + 30
+            guard nameStart + nameLen + extraLen + compSize <= bytes.count else { break }
+            let fname = String(bytes: bytes[nameStart..<nameStart + nameLen], encoding: .utf8) ?? ""
+            let dataStart = nameStart + nameLen + extraLen
+            let comp = Array(bytes[dataStart..<dataStart + compSize])
+            if !fname.hasSuffix("/") {
+                if method == 0 { out[fname] = Data(comp) }
+                else if method == 8, let raw = inflateRaw(comp) { out[fname] = raw }
+            }
+            o = dataStart + compSize
+        }
+        return out.isEmpty ? nil : out
+    }
+    private static func inflateRaw(_ comp: [UInt8]) -> Data? {
+        var stream = z_stream()
+        guard inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        return comp.withUnsafeBufferPointer { src in
+            stream.next_in = UnsafeMutablePointer(mutating: src.baseAddress)
+            stream.avail_in = uInt(comp.count)
+            while true {
+                let r = chunk.withUnsafeMutableBufferPointer { dst -> Int32 in
+                    stream.next_out = dst.baseAddress
+                    stream.avail_out = uInt(dst.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = chunk.count - Int(stream.avail_out)
+                out.append(contentsOf: chunk[..<produced])
+                if r == Z_STREAM_END { return out }
+                if r != Z_OK || produced == 0 { return nil }
+            }
+        }
     }
     func deleteScript(_ id: UUID) {
         scripts.removeAll { $0.id == id }

@@ -1,9 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ScriptManagerView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
     @State private var editing: UserScript?
+    @State private var importing = false
+    @State private var importMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -67,10 +70,27 @@ struct ScriptManagerView: View {
             .navigationTitle("油猴脚本")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { editing = UserScript(code: Self.template) } label: { Image(systemName: "plus") }
+                    Menu {
+                        Button { editing = UserScript(code: Self.template) } label: {
+                            Label("新建脚本", systemImage: "doc.badge.plus")
+                        }
+                        Button { importing = true } label: {
+                            Label("从文件导入（.user.js / 插件 .zip）", systemImage: "folder")
+                        }
+                    } label: { Image(systemName: "plus") }
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
+            .fileImporter(isPresented: $importing,
+                          allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let u = urls.first {
+                    importMessage = store.importScriptFile(u)
+                }
+            }
+            .alert("导入", isPresented: Binding(get: { importMessage != nil },
+                                               set: { if !$0 { importMessage = nil } })) {
+                Button("好") { importMessage = nil }
+            } message: { Text(importMessage ?? "") }
             .sheet(item: $editing) { s in
                 ScriptEditorView(script: s).environmentObject(store)
             }

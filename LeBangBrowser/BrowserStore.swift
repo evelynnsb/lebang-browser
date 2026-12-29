@@ -119,7 +119,16 @@ final class BrowserStore: NSObject, ObservableObject {
         load()
         loadGMValues()
         if tabs.isEmpty { tabs = [BrowserTab()] }
-        activeTabID = tabs.first?.id
+        if let raw = UserDefaults.standard.string(forKey: "activeTabID"),
+           let saved = UUID(uuidString: raw), tabs.contains(where: { $0.id == saved }) {
+            activeTabID = saved
+        } else { activeTabID = tabs.first?.id }
+        // 切后台/被杀前落盘，重启恢复上次页面
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.save() }
+            }
+        }
         compileAdRules()
         // 重启后生效：脚本已从 UserDefaults 读回，@require 缓存缺失的补下载
         scripts.filter(\.enabled).forEach { ensureRequires(for: $0) }
@@ -207,7 +216,7 @@ final class BrowserStore: NSObject, ObservableObject {
             pageVideoPlaying = false; lastPlayingInfo = nil
         }
         activeTabID = id; expandBar(); refreshNavState()
-        touchTab(id)
+        touchTab(id); save()
     }
     /// 地址栏左右滑动切换标签（仿 Safari）
     func switchTab(offset: Int) {
@@ -345,6 +354,7 @@ final class BrowserStore: NSObject, ObservableObject {
               let i = tabs.firstIndex(where: { $0.id == id }) else { return }
         if let u = w.url?.absoluteString, tabs[i].urlString != u {
             tabs[i].urlString = u
+            save()
             // SPA pushState 换 URL 不触发 didFinish，脚本要按新 URL 重新判定注入
             if u.hasPrefix("http"), fallbackInjectedURL[id] != u, !w.isLoading {
                 fallbackInjectedURL[id] = u
@@ -1999,6 +2009,8 @@ final class BrowserStore: NSObject, ObservableObject {
         d.set(try? JSONEncoder().encode(tabs), forKey: "tabs")
         d.set(try? JSONEncoder().encode(bookmarks), forKey: "bookmarks")
         d.set(try? JSONEncoder().encode(Array(history.prefix(300))), forKey: "history")
+        d.set(activeTabID?.uuidString, forKey: "activeTabID")
+        d.synchronize()
     }
     private func saveScripts() {
         UserDefaults.standard.set(try? JSONEncoder().encode(scripts), forKey: "scripts")

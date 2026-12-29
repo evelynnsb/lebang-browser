@@ -259,7 +259,7 @@ final class FloatingWindow: ObservableObject, Identifiable {
     static func defaultGeometry(screen: CGSize, index: Int, aspect: CGFloat)
         -> (size: CGSize, position: CGPoint) {
         let a = aspect > 0.1 && aspect.isFinite ? aspect : 16.0 / 9.0
-        let width = max(140, screen.width - 8)
+        let width = max(140, screen.width)
         var totalHeight = width / a
         // 横向永远拉满，竖屏视频只封顶高度（画面在窗内按比例适配），不缩宽度
         totalHeight = min(totalHeight, screen.height * 0.78)

@@ -20,8 +20,16 @@ struct PlayingVideoInfo {
     var isDirect: Bool { src.hasPrefix("http://") || src.hasPrefix("https://") }
 }
 
+/// 页面加载进度单独成对象：estimatedProgress 高频变化只重绘进度条本身，
+/// 不再连带整个 ContentView（底栏/Menu/WebView 容器）一起重算
+@MainActor
+final class LoadProgressState: ObservableObject {
+    @Published var value: Double = 0
+}
+
 @MainActor
 final class BrowserStore: NSObject, ObservableObject {
+    let loadProgress = LoadProgressState()
     @Published var tabs: [BrowserTab] = [BrowserTab()]
     @Published var activeTabID: UUID?
     @Published var bookmarks: [Bookmark] = []
@@ -42,7 +50,6 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var isLoading = false
-    @Published var progress: Double = 0
     @Published var sniffedVideos: [SniffedVideo] = []
     @Published var sniffStatus: String = "还没嗅探"
     @Published var blobDetected = false
@@ -80,6 +87,10 @@ final class BrowserStore: NSObject, ObservableObject {
     @Published var startPhotoVersion = 0
     private var startPhotoCache: UIImage?
     @Published var tabSnapshots: [UUID: UIImage] = [:]
+    private var lastSnapshotAt: [UUID: Date] = [:]
+    private var lastTitleSyncAt: [UUID: Date] = [:]
+    private var requireCodeCache: [String: String] = [:]
+    private var lastProgressPublish = Date.distantPast
     private var tabUseOrder: [UUID] = []
     private var adRuleList: WKContentRuleList?
     private var downloadIDs: [ObjectIdentifier: UUID] = [:]
@@ -207,20 +218,32 @@ final class BrowserStore: NSObject, ObservableObject {
         tabUseOrder.removeAll { $0 == id }; tabUseOrder.append(id)
     }
     /// 懒加载/内存：只保留最近用的几个 WKWebView，其余释放（标签 URL 还在，点回去自动重载）
-    private func evictInactiveWebViews(keep: Int = 5) {
+    private func evictInactiveWebViews(keep: Int = 3) {
         var keepIDs = Set(tabUseOrder.suffix(keep))
         if let a = activeTabID { keepIDs.insert(a) }
         for id in Array(webViews.keys) where !keepIDs.contains(id) {
             webViews[id]?.stopLoading(); webViews[id] = nil; observations[id] = nil
         }
     }
-    func captureSnapshot() {
+    func captureSnapshot(force: Bool = false) {
         guard let id = activeTabID, let w = webViews[id],
               tabs.first(where: { $0.id == id })?.urlString != Self.startPageURL else { return }
+        // takeSnapshot 是 GPU 回读，didFinish/切标签/开网格都调会连环触发；
+        // 同一标签 4 秒内只截一次（开网格时 force 保证最新），宽度降到 240 够网格显示
+        if !force, let last = lastSnapshotAt[id], Date().timeIntervalSince(last) < 4 { return }
+        lastSnapshotAt[id] = Date()
         let cfg = WKSnapshotConfiguration()
-        cfg.snapshotWidth = 360
+        cfg.snapshotWidth = 240
         w.takeSnapshot(with: cfg) { [weak self] img, _ in
-            Task { @MainActor in if let img { self?.tabSnapshots[id] = img } }
+            Task { @MainActor in
+                guard let self, let img else { return }
+                self.tabSnapshots[id] = img
+                // 快照缓存上限：只留最近用的 12 个标签，防内存涨
+                if self.tabSnapshots.count > 12 {
+                    let keep = Set(self.tabUseOrder.suffix(12)).union([id])
+                    self.tabSnapshots = self.tabSnapshots.filter { keep.contains($0.key) }
+                }
+            }
         }
     }
 
@@ -258,12 +281,22 @@ final class BrowserStore: NSObject, ObservableObject {
         observations[tab.id] = [
             w.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in Task { @MainActor in self?.refreshNavState() } },
             w.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in Task { @MainActor in self?.refreshNavState() } },
-            w.observe(\.isLoading, options: [.new]) { [weak self] v, _ in Task { @MainActor in self?.isLoading = v.isLoading } },
+            w.observe(\.isLoading, options: [.new]) { [weak self] v, _ in
+                Task { @MainActor in
+                    guard let self, v === self.activeWebView, self.isLoading != v.isLoading else { return }
+                    self.isLoading = v.isLoading
+                }
+            },
             w.observe(\.estimatedProgress, options: [.new]) { [weak self] v, _ in
                 Task { @MainActor in
                     guard let self, v === self.activeWebView else { return }
-                    if abs(self.progress - v.estimatedProgress) > 0.02 || v.estimatedProgress >= 1 {
-                        self.progress = v.estimatedProgress
+                    // 节流：变化够大且距上次发布 >80ms 才发（进度条肉眼无差）
+                    let now = Date()
+                    if (abs(self.loadProgress.value - v.estimatedProgress) > 0.04
+                        && now.timeIntervalSince(self.lastProgressPublish) > 0.08)
+                        || v.estimatedProgress >= 1 {
+                        self.lastProgressPublish = now
+                        self.loadProgress.value = v.estimatedProgress
                     }
                 }
             },
@@ -320,7 +353,14 @@ final class BrowserStore: NSObject, ObservableObject {
                 }
             }
         }
-        if let t = w.title, !t.isEmpty, tabs[i].title != t { tabs[i].title = t }
+        if let t = w.title, !t.isEmpty, tabs[i].title != t {
+            // 有些站点标题每秒变（倒计时/未读数），写 tabs 数组会整页重绘，节流到 1 秒
+            let now = Date()
+            if now.timeIntervalSince(lastTitleSyncAt[id] ?? .distantPast) > 1 {
+                lastTitleSyncAt[id] = now
+                tabs[i].title = t
+            }
+        }
         refreshNavState()
     }
     func refreshNavState() {
@@ -454,7 +494,7 @@ final class BrowserStore: NSObject, ObservableObject {
     /// 相册选图存沙盒（压缩+限尺寸），重启保留；成功后切到 photo 背景立即生效
     func saveStartPhoto(_ data: Data) {
         guard let image = UIImage(data: data) else { return }
-        let maxSide: CGFloat = 1600
+        let maxSide: CGFloat = 1200
         let scale = min(1, maxSide / max(image.size.width, image.size.height))
         let target = CGSize(width: image.size.width * scale, height: image.size.height * scale)
         let renderer = UIGraphicsImageRenderer(size: target)
@@ -648,7 +688,12 @@ final class BrowserStore: NSObject, ObservableObject {
         return dir.appendingPathComponent(hash + ".js")
     }
     private func requireCode(for urlString: String) -> String? {
-        try? String(contentsOf: requireCacheURL(for: urlString), encoding: .utf8)
+        // @require 库可能几百 KB，每次装脚本/建 WebView 都读盘太贵，内存缓存一份
+        if let hit = requireCodeCache[urlString] { return hit }
+        guard let code = try? String(contentsOf: requireCacheURL(for: urlString), encoding: .utf8)
+        else { return nil }
+        requireCodeCache[urlString] = code
+        return code
     }
     /// @require 没缓存就下载，下载完重新注入并刷新当前页立即生效
     func ensureRequires(for s: UserScript) {
@@ -720,7 +765,7 @@ final class BrowserStore: NSObject, ObservableObject {
         if selfCheckScript == nil {
             var sc = UserScript(code: Self.selfCheckCode)
             sc.id = Self.selfCheckID; sc.name = "脚本自检（乐邦）"; sc.enabled = false
-            scripts.append(sc); save()
+            scripts.append(sc); saveScripts()
         }
     }
     func setSelfCheck(_ on: Bool) {
@@ -733,7 +778,7 @@ final class BrowserStore: NSObject, ObservableObject {
         // 已创建的 webView 必须 removeAllUserScripts 后重加（installScripts 内已做），
         // 且只对后续导航生效，所以改完脚本要刷新当前页才立即生效
         webViews.values.forEach { installScripts(into: $0) }
-        save()
+        saveScripts()
         if reloadActive, let w = activeWebView, w.url?.absoluteString.hasPrefix("http") == true {
             w.reload()
         }
@@ -1261,8 +1306,12 @@ final class BrowserStore: NSObject, ObservableObject {
       }
       function scanTextCandidates(text){
         if (!text || typeof text !== 'string') return;
+        // 先快速嗅关键词，没有视频扩展名直接跳过（绝大多数接口响应走这条）
+        if (text.indexOf('.m3u8') === -1 && text.indexOf('.mp4') === -1 &&
+            text.indexOf('.mpd') === -1 && text.indexOf('.webm') === -1 &&
+            text.indexOf('.flv') === -1 && text.indexOf('m3u8') === -1) return;
         var t = text;
-        if (t.length > 2000000) t = t.slice(0, 2000000);
+        if (t.length > 512000) t = t.slice(0, 512000);
         t = t.replace(/\\\//g, '/')
              .replace(/\\u0026/gi, '&').replace(/\\u003d/gi, '=')
              .replace(/\\u003f/gi, '?').replace(/&amp;/g, '&');
@@ -1335,9 +1384,11 @@ final class BrowserStore: NSObject, ObservableObject {
                 var ct = resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '';
                 var k = kindOfContentType(ct);
                 if (k) bufferCandidate(resp.url || url, k, ++batchSeq, 0);
-                if (/json|text|html|javascript|mpegurl|dash/i.test(ct)) {
+                // 只扫可能藏播放地址的响应：接口 JSON / 播放列表。
+                // HTML/JS/CSS 响应 clone+读全文是纯浪费（每页几十个请求）
+                if (/json|mpegurl|dash/i.test(ct)) {
                   resp.clone().text().then(function(t){
-                    if (t && t.length < 2000000) scanTextCandidates(t);
+                    if (t && t.length < 512000) scanTextCandidates(t);
                     playingVideos().forEach(maybePromote);
                   }).catch(function(){});
                 } else {
@@ -1366,7 +1417,8 @@ final class BrowserStore: NSObject, ObservableObject {
               var k = kindOfContentType(ct);
               if (k) bufferCandidate(xhr.responseURL || xhr.__lebangURL, k, ++batchSeq, 0);
               if (!xhr.responseType || xhr.responseType === 'text') {
-                if (xhr.responseText && xhr.responseText.length < 2000000) scanTextCandidates(xhr.responseText);
+                if (xhr.responseText && xhr.responseText.length < 512000 &&
+                    /json|mpegurl|dash/i.test(ct)) scanTextCandidates(xhr.responseText);
               } else if (xhr.responseType === 'json' && xhr.response) {
                 scanTextCandidates(JSON.stringify(xhr.response));
               }
@@ -1441,7 +1493,9 @@ final class BrowserStore: NSObject, ObservableObject {
         // 正在播放的直链顺手回报，保证小窗按钮出现（去重，不刷屏）
         onVideoPlaying(v);
         var info = videoInfo(v);
-        var key = info.src + '|' + Math.round(info.currentTime);
+        // key 不带 currentTime：播放中状态不变就不重复 postMessage 吵醒原生层
+        // （弹出小窗时走 __lebangPopoutCurrent 现场取最新进度，不靠这里）
+        var key = info.src + '|' + info.rate + '|' + info.muted;
         if (key === lastPlayingKey) return;
         lastPlayingKey = key;
         info.type = 'playing';
@@ -1455,7 +1509,7 @@ final class BrowserStore: NSObject, ObservableObject {
           }
         }, true);
       });
-      setInterval(reportPlaying, 2000);
+      setInterval(reportPlaying, 4000);
       // 长按视频（约 500ms 未移动）弹出小窗；播放器控制层盖住 video 时按坐标找
       var lpTimer = null, lpStart = null, lpVideo = null, suppressClickUntil = 0;
       function videoAtPoint(x, y, target){
@@ -1486,6 +1540,8 @@ final class BrowserStore: NSObject, ObservableObject {
       document.addEventListener('touchstart', function(e){
         try {
           if (!e.touches || e.touches.length !== 1) { cancelLongPress(); return; }
+          // 页面没视频就别做坐标查找/强制布局（普通页面每次触摸都省掉）
+          if (!document.querySelector('video')) return;
           var t = e.touches[0];
           var v = videoAtPoint(t.clientX, t.clientY, e.target);
           if (!v || (v.readyState === 0 && !v.currentSrc && !v.src)) return;
@@ -1918,12 +1974,16 @@ final class BrowserStore: NSObject, ObservableObject {
     var isBookmarked: Bool { activeTab.map { t in bookmarks.contains { $0.urlString == t.urlString } } ?? false }
 
     // MARK: - Persistence
+    /// 轻量保存（标签/书签/历史）：每次页面加载完成都会调，
+    /// 不能连脚本一起编码——脚本代码可能几百 KB，JSON 编码是主线程实打实的卡顿
     private func save() {
         let d = UserDefaults.standard
         d.set(try? JSONEncoder().encode(tabs), forKey: "tabs")
         d.set(try? JSONEncoder().encode(bookmarks), forKey: "bookmarks")
         d.set(try? JSONEncoder().encode(Array(history.prefix(300))), forKey: "history")
-        d.set(try? JSONEncoder().encode(scripts), forKey: "scripts")
+    }
+    private func saveScripts() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(scripts), forKey: "scripts")
     }
     private func load() {
         let d = UserDefaults.standard
@@ -2016,10 +2076,11 @@ extension BrowserStore: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in
             if webView === self.activeWebView {
-                self.scriptMenuCommands = []
-                self.injectedScriptNames = []
+                if !self.scriptMenuCommands.isEmpty { self.scriptMenuCommands = [] }
+                if !self.injectedScriptNames.isEmpty { self.injectedScriptNames = [] }
                 self.expandBar()
-                self.loadError = nil; self.failedURLString = nil
+                if self.loadError != nil { self.loadError = nil }
+                if self.failedURLString != nil { self.failedURLString = nil }
                 // 不要在这里清嗅探结果：重定向/站内跳转/播放器触发的导航会把
                 // 刚嗅到的视频清掉，小窗按钮永远不出现。清理由 navigate/selectTab 做。
             }
@@ -2048,9 +2109,13 @@ extension BrowserStore: WKNavigationDelegate {
                 }
             }
             if let u = webView.url?.absoluteString, u.hasPrefix("http") {
-                self.history.removeAll { $0.urlString == u }
-                self.history.insert(HistoryItem(title: webView.title ?? u, urlString: u), at: 0)
-                self.save()
+                // 同一页重复 didFinish（重定向/SPA）不重复写历史+存盘
+                if self.history.first?.urlString != u {
+                    self.history.removeAll { $0.urlString == u }
+                    self.history.insert(HistoryItem(title: webView.title ?? u, urlString: u), at: 0)
+                    if self.history.count > 300 { self.history.removeLast(self.history.count - 300) }
+                    self.save()
+                }
                 self.captureSnapshot()
                 self.checkWhiteScreen(webView)
             }
@@ -2147,7 +2212,11 @@ extension BrowserStore: WKDownloadDelegate {
             self.downloadObs[item.id] = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
                 Task { @MainActor in
                     guard let self, let i = self.downloads.firstIndex(where: { $0.id == item.id }) else { return }
-                    self.downloads[i].progress = prog.totalUnitCount > 0 ? prog.fractionCompleted : -1
+                    // 进度变化 <2% 不发布，避免下载时整页跟着重绘
+                    let p = prog.totalUnitCount > 0 ? prog.fractionCompleted : -1
+                    if abs(self.downloads[i].progress - p) > 0.02 || p >= 1 {
+                        self.downloads[i].progress = p
+                    }
                 }
             }
         }
@@ -2311,7 +2380,7 @@ extension BrowserStore: WKScriptMessageHandler {
                     pageURL: body["page"] as? String ?? "",
                     title: body["title"] as? String ?? ""))
             } else if type == "blob" {
-                if fromActive { self.blobDetected = true }
+                if fromActive, !self.blobDetected { self.blobDetected = true }
             } else if type == "playing" {
                 guard fromActive else { return }
                 if (body["playing"] as? Bool) == true {

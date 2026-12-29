@@ -107,7 +107,11 @@ struct FloatingPlayerView: View {
         // position 只放已提交的位置；拖动中只改 offset（纯 transform，不触发布局）
         .position(window.position)
         .offset(dragOffset)
-        .onAppear { scheduleHide() }
+        .onAppear { window.controlsVisible = showControls; scheduleHide() }
+        .onChange(of: showControls) { _, visible in
+            window.controlsVisible = visible
+            if visible { window.updateTimes() }
+        }
         .onDisappear { hideTask?.cancel() }
         .onChange(of: window.isPlaying) { _, playing in
             // 暂停保持显示；恢复播放重新计时
@@ -725,7 +729,7 @@ private struct FullscreenControls: View, Equatable {
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 20).padding(.vertical, 14)
-            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.55), in: Capsule())
             Text("双指缩放画面 · 拖动平移 · 双击还原")
                 .font(.caption2).foregroundStyle(.white.opacity(0.7))
                 .padding(.top, 8)

@@ -234,6 +234,9 @@ final class FloatingWindow: ObservableObject, Identifiable {
     @Published var bufferedEnd: Double = 0
     @Published var isLive = false
     var isScrubbing = false                    // 拖动进度条中，定时刷新不覆盖显示
+    /// 控制栏是否可见（视图同步进来，非 @Published）：隐藏时不发布 currentTime，
+    /// 免得每 0.25 秒整窗重绘一次纯视频画面
+    var controlsVisible = true
     static let rates: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
     let player: AVPlayer
     private var statusObservation: NSKeyValueObservation?
@@ -288,8 +291,9 @@ final class FloatingWindow: ObservableObject, Identifiable {
             Task { @MainActor in self?.updateTimes() }
         }
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.updateTimes() }
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
+            // 队列已是主队列且类是 @MainActor，直接同步处理，少派一个 Task
+            MainActor.assumeIsolated { self?.updateTimes() }
         }
         // 从网页当前播放进度继续（直播/未知时长不 seek，避免跳到错误位置）
         if startTime > 1, startTime.isFinite {
@@ -322,10 +326,10 @@ final class FloatingWindow: ObservableObject, Identifiable {
         let buffered = ranges.map { $0.start.seconds + $0.duration.seconds }
             .filter { $0.isFinite }.max() ?? 0
         let capped = duration > 0 ? min(buffered, duration) : buffered
-        if abs(bufferedEnd - capped) > 0.1 { bufferedEnd = capped }
-        if !isScrubbing {
+        if controlsVisible, abs(bufferedEnd - capped) > 0.5 { bufferedEnd = capped }
+        if !isScrubbing, controlsVisible || !isPlaying {
             let cur = player.currentTime().seconds
-            if cur.isFinite, abs(currentTime - cur) > 0.05 { currentTime = max(0, cur) }
+            if cur.isFinite, abs(currentTime - cur) > 0.1 { currentTime = max(0, cur) }
         }
     }
     /// 跳转到指定秒数（点按/拖动进度条松手时调用）

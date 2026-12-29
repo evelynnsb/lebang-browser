@@ -14,8 +14,6 @@ struct ContentView: View {
     @State private var showVideos = false
     @State private var showDownloads = false
     @State private var showStartSettings = false
-    @State private var barDragX: CGFloat = 0
-    @State private var barDragY: CGFloat = 0
     // 0 未判定 / 1 横向切标签 / 2 纵向上滑进标签网格（方向锁定，防误触）
     @State private var barDragAxis = 0
     @FocusState private var addressFocused: Bool
@@ -45,10 +43,7 @@ struct ContentView: View {
                     WebViewContainer(tab: tab).id(tab.id)
                 }
                 if store.isLoading && !isStartPage {
-                    ProgressView(value: store.progress)
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                        .allowsHitTesting(false)
+                    LoadProgressBar(state: store.loadProgress)
                 }
                 if let err = store.loadError {
                     loadErrorView(err)
@@ -287,9 +282,8 @@ struct ContentView: View {
                     else if abs(w) > abs(h) * 1.1 { barDragAxis = 1 }
                     else { return }
                 }
-                // 只记录方向，不位移视图（命中区与视觉保持一致）
-                barDragX = w
-                barDragY = h
+                // 只做方向锁定，不写 @State 位移（写了每帧整页重绘；也不位移视图）
+                _ = (w, h)
             }
             .onEnded { v in
                 let axis = barDragAxis
@@ -313,22 +307,19 @@ struct ContentView: View {
     }
 
     private func resetBarDrag() {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-            barDragX = 0
-            barDragY = 0
-        }
+        barDragAxis = 0
     }
 
     /// 打开标签网格：快照异步生成（takeSnapshot 本身异步，不挡动画），网格淡入
     private func openTabs() {
-        barDragAxis = 0; barDragX = 0; barDragY = 0
-        store.captureSnapshot()
+        barDragAxis = 0
+        store.captureSnapshot(force: true)
         withAnimation(.spring(response: 0.44, dampingFraction: 0.86)) {
             showTabs = true
         }
     }
     private func closeTabs() {
-        barDragAxis = 0; barDragX = 0; barDragY = 0
+        barDragAxis = 0
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             showTabs = false
         }
@@ -529,7 +520,14 @@ struct ContentView: View {
 
 /// favicon 内存缓存，按域名存；底层走 URLCache 磁盘缓存，重启后也不用每次重下。
 enum FaviconCache {
-    static let images = NSCache<NSString, UIImage>()
+    static let images: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 200
+        c.totalCostLimit = 16 << 20
+        return c
+    }()
+    /// 失败域名负缓存：不然每次出现都把 4 个候选 URL 重试一遍
+    private static var failedHosts: Set<String> = []
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.requestCachePolicy = .returnCacheDataElseLoad
@@ -541,6 +539,7 @@ enum FaviconCache {
     /// 依次尝试：apple-touch-icon（高清，Safari 同款来源）→ /favicon.ico → Google favicon 服务。
     static func load(host: String) async -> UIImage? {
         if let hit = images.object(forKey: host as NSString) { return hit }
+        if failedHosts.contains(host) { return nil }
         let candidates = [
             "https://\(host)/apple-touch-icon.png",
             "https://\(host)/favicon.ico",
@@ -554,12 +553,26 @@ enum FaviconCache {
                          forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await session.data(for: req),
                   (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
-                  let img = UIImage(data: data), img.size.width >= 16
+                  let raw = UIImage(data: data), raw.size.width >= 16
             else { continue }
-            images.setObject(img, forKey: host as NSString)
+            // 缩到 128 以内再缓存：apple-touch-icon 常 180~512px，网格里解码/合成都贵
+            let img = Self.downscaled(raw, maxSide: 128)
+            images.setObject(img, forKey: host as NSString,
+                             cost: Int(img.size.width * img.size.height * 4))
             return img
         }
+        failedHosts.insert(host)
         return nil
+    }
+
+    private static func downscaled(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > maxSide else { return image }
+        let scale = maxSide / longest
+        let target = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        return UIGraphicsImageRenderer(size: target).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
     }
 }
 
@@ -1131,7 +1144,7 @@ struct TabsGridView: View {
             .overlay(shape.strokeBorder(Color.black.opacity(isActive ? 0.14 : 0.05),
                                        lineWidth: isActive ? 1 : 0.5))
             .shadow(color: .black.opacity(isActive ? 0.16 : 0.10),
-                    radius: isActive ? 10 : 7, y: 3)
+                    radius: isActive ? 6 : 4, y: 2)
             .contentShape(shape)
     }
 
@@ -1359,14 +1372,27 @@ struct ShareURL: Identifiable {
 // glassEffect 挂在含按钮/Menu/手势的容器上是底栏失效的嫌疑项之一，
 // 优先保证能点，视觉用 ultraThinMaterial 近似）
 extension View {
+    // 近实底代替 ultraThinMaterial：毛玻璃要对底下滚动的网页做实时背景模糊，
+    // 是底栏拖帧的大头；0.94 不透明度视觉接近，合成便宜得多。阴影半径也收小。
     func glassCapsule() -> some View {
-        self.background(.ultraThinMaterial, in: Capsule())
+        self.background(Color(.systemBackground).opacity(0.94), in: Capsule())
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
     }
     func glassCircle() -> some View {
-        self.background(.ultraThinMaterial, in: Circle())
+        self.background(Color(.systemBackground).opacity(0.94), in: Circle())
             .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+}
+
+/// 加载进度条：只观察独立的 LoadProgressState，进度变化不重绘主界面
+struct LoadProgressBar: View {
+    @ObservedObject var state: LoadProgressState
+    var body: some View {
+        ProgressView(value: state.value)
+            .progressViewStyle(.linear)
+            .tint(.accentColor)
+            .allowsHitTesting(false)
     }
 }

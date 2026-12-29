@@ -17,6 +17,8 @@ struct PlayingVideoInfo {
     var muted: Bool = false
     var playing: Bool = false
     var area: Double = 0          // 视频显示面积，多个播放时取最大的
+    var videoWidth: Double = 0    // 原始分辨率，小窗默认高度按此比例
+    var videoHeight: Double = 0
     var isDirect: Bool { src.hasPrefix("http://") || src.hasPrefix("https://") }
 }
 
@@ -1467,7 +1469,8 @@ final class BrowserStore: NSObject, ObservableObject {
           duration: isFinite(v.duration) ? v.duration : 0,
           rate: v.playbackRate || 1, volume: v.volume,
           muted: !!v.muted, playing: !v.paused && !v.ended,
-          area: Math.round((r.width || 0) * (r.height || 0))
+          area: Math.round((r.width || 0) * (r.height || 0)),
+          videoWidth: v.videoWidth || 0, videoHeight: v.videoHeight || 0
         };
       }
       function bestVideo(onlyPlaying){
@@ -1680,7 +1683,8 @@ final class BrowserStore: NSObject, ObservableObject {
 
     // MARK: - Floating windows
     func openFloating(_ video: SniffedVideo, startTime: Double = 0,
-                      rate: Double = 1, volume: Double = 1, muted: Bool = false) {
+                      rate: Double = 1, volume: Double = 1, muted: Bool = false,
+                      aspectHint: CGFloat = 0) {
         guard let url = URL(string: video.urlString) else { return }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -1711,9 +1715,21 @@ final class BrowserStore: NSObject, ObservableObject {
                     url: url, title: title,
                     index: self.floatingWindows.count, headers: h,
                     startTime: startTime, startRate: Float(rate),
-                    startVolume: Float(volume), startMuted: muted))
+                    startVolume: Float(volume), startMuted: muted,
+                    screenSize: Self.keyWindowSize(), aspectHint: aspectHint))
             }
         }
+    }
+    /// 当前窗口尺寸（横竖屏都准），小窗默认横向最大/居中位置按它算
+    static func keyWindowSize() -> CGSize {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            if let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+                return win.bounds.size
+            }
+            return scene.screen.bounds.size
+        }
+        return UIScreen.main.bounds.size
     }
     func closeFloating(_ id: UUID) {
         floatingWindows.first { $0.id == id }?.close()
@@ -1809,9 +1825,11 @@ final class BrowserStore: NSObject, ObservableObject {
            info.currentTime < info.duration - 2 {
             start = info.currentTime
         }
+        let aspect: CGFloat = (info?.videoWidth ?? 0) > 0 && (info?.videoHeight ?? 0) > 0
+            ? CGFloat(info!.videoWidth / info!.videoHeight) : 0
         openFloating(video, startTime: start,
                      rate: info?.rate ?? 1, volume: info?.volume ?? 1,
-                     muted: info?.muted ?? false)
+                     muted: info?.muted ?? false, aspectHint: aspect)
         // 网页原视频暂停，避免双声；关小窗不自动恢复，用户自己点播放
         pausePageVideos()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -2415,6 +2433,8 @@ extension BrowserStore {
         info.muted = (body["muted"] as? Bool) ?? false
         info.playing = (body["playing"] as? Bool) ?? false
         info.area = num("area")
+        info.videoWidth = num("videoWidth")
+        info.videoHeight = num("videoHeight")
         return info
     }
 }

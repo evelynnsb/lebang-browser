@@ -171,6 +171,7 @@ private struct FloatingTitleBar: View, Equatable {
                     }
                     .onEnded { v in
                         // 松手才写回模型位置，并与 offset 清零同帧完成，无跳变
+                        window.userAdjusted = true
                         withTransaction(Transaction(animation: nil)) {
                             window.position.x += v.translation.width
                             window.position.y += v.translation.height
@@ -322,6 +323,7 @@ private struct FloatingVideoArea: View, Equatable {
                     }
                     .onEnded { v in
                         if dragMode == 1 {
+                            window.userAdjusted = true
                             withTransaction(Transaction(animation: nil)) {
                                 window.position.x += v.translation.width
                                 window.position.y += v.translation.height
@@ -393,6 +395,7 @@ private struct FloatingVideoArea: View, Equatable {
                                 resizeDelta = v.translation
                             }
                             .onEnded { v in
+                                window.userAdjusted = true
                                 withTransaction(Transaction(animation: nil)) {
                                     window.size.width = max(140, window.size.width + v.translation.width)
                                     window.size.height = max(80, window.size.height + v.translation.height)

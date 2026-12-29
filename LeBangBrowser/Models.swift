@@ -220,7 +220,13 @@ final class FloatingWindow: ObservableObject, Identifiable {
     let url: URL
     @Published var title: String
     @Published var position: CGPoint
-    @Published var size: CGSize = CGSize(width: 280, height: 180)
+    @Published var size: CGSize
+    /// 新开默认几何所需：屏幕尺寸与开窗序号（错开用）；用户手动拖/缩放后置位，
+    /// 元数据到达也不再自动改尺寸/位置
+    private let screenSize: CGSize
+    private let openIndex: Int
+    var userAdjusted = false
+    private var appliedAspect: CGFloat = 0
     @Published var isMuted = false
     @Published var isMinimized = false
     @Published var isPlaying = true
@@ -240,17 +246,51 @@ final class FloatingWindow: ObservableObject, Identifiable {
     static let rates: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
     let player: AVPlayer
     private var statusObservation: NSKeyValueObservation?
+    private var sizeObservation: NSKeyValueObservation?
     private var loadedObservation: NSKeyValueObservation?
     private var failObserver: NSObjectProtocol?
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
 
+    /// 默认几何：横向最大（屏幕宽减左右各 10pt），纵向按视频原始比例；
+    /// 高度封顶屏幕可用高 70%，超了按高度反算宽度居中。size.height 不含标题栏
+    /// 占位 38（视图总高 = size.height + 38），故先算总高再扣掉。
+    /// aspect = 宽/高，未知传 0 先按 16:9 占位，元数据到达后修正。
+    static func defaultGeometry(screen: CGSize, index: Int, aspect: CGFloat)
+        -> (size: CGSize, position: CGPoint) {
+        let a = aspect > 0.1 && aspect.isFinite ? aspect : 16.0 / 9.0
+        var width = max(140, screen.width - 20)
+        var totalHeight = width / a
+        let maxHeight = screen.height * 0.70
+        if totalHeight > maxHeight {
+            totalHeight = maxHeight
+            width = totalHeight * a
+        }
+        totalHeight = max(totalHeight, 100)
+        let size = CGSize(width: width, height: max(62, totalHeight - 38))
+        // 居中偏上；多个小窗逐个下移错开，钳制在屏内且不贴底栏
+        let staggerY = CGFloat(index % 4) * 22
+        let staggerX = CGFloat(index % 3 - 1) * 8
+        let x = min(max(screen.width / 2 + staggerX, width / 2 + 4),
+                    max(width / 2 + 4, screen.width - width / 2 - 4))
+        let y = min(max(screen.height * 0.42 + staggerY, totalHeight / 2 + 56),
+                    max(totalHeight / 2 + 56, screen.height - totalHeight / 2 - 96))
+        return (size, CGPoint(x: x, y: y))
+    }
+
     init(url: URL, title: String, index: Int, headers: [String: String] = [:],
          startTime: Double = 0, startRate: Float = 1.0,
-         startVolume: Float = 1.0, startMuted: Bool = false) {
+         startVolume: Float = 1.0, startMuted: Bool = false,
+         screenSize: CGSize = CGSize(width: 393, height: 852),
+         aspectHint: CGFloat = 0) {
         self.url = url
         self.title = title
-        self.position = CGPoint(x: 170 + CGFloat(index % 3) * 22, y: 240 + CGFloat(index % 4) * 34)
+        self.screenSize = screenSize
+        self.openIndex = index
+        let geo = Self.defaultGeometry(screen: screenSize, index: index, aspect: aspectHint)
+        self.size = geo.size
+        self.position = geo.position
+        self.appliedAspect = aspectHint
         // 直播 m3u8 普遍校验 Referer/UA，不带头 AVPlayer 会 403 黑屏
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
@@ -273,6 +313,12 @@ final class FloatingWindow: ObservableObject, Identifiable {
                     self.errorMessage = "播放失败：\(item.error?.localizedDescription ?? "源不可用")\(hint)"
                 }
             }
+        }
+        // 元数据到达拿到真实尺寸后，按原始比例修正默认高度（用户已手动调整则不动）
+        sizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
+            let ps = item.presentationSize
+            guard ps.width > 0, ps.height > 0 else { return }
+            Task { @MainActor in self?.applyVideoAspect(ps.width / ps.height) }
         }
         failObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
@@ -347,6 +393,15 @@ final class FloatingWindow: ObservableObject, Identifiable {
             }
         }
     }
+    /// 按视频原始比例重算默认尺寸/位置；仅新开未手动调整时生效，比例没变不重复改
+    func applyVideoAspect(_ aspect: CGFloat) {
+        guard !userAdjusted, !isMinimized, aspect > 0.1, aspect.isFinite else { return }
+        guard abs(aspect - appliedAspect) > 0.01 else { return }
+        appliedAspect = aspect
+        let geo = Self.defaultGeometry(screen: screenSize, index: openIndex, aspect: aspect)
+        size = geo.size
+        position = geo.position
+    }
     func toggleMute() { isMuted.toggle(); player.isMuted = isMuted }
     func togglePlay() {
         isPlaying.toggle()
@@ -366,6 +421,7 @@ final class FloatingWindow: ObservableObject, Identifiable {
     }
     func close() {
         statusObservation?.invalidate(); statusObservation = nil
+        sizeObservation?.invalidate(); sizeObservation = nil
         loadedObservation?.invalidate(); loadedObservation = nil
         if let timeObserver { player.removeTimeObserver(timeObserver); self.timeObserver = nil }
         if let failObserver { NotificationCenter.default.removeObserver(failObserver) }

@@ -20,6 +20,8 @@ struct ContentView: View {
 
     private var isStartPage: Bool { store.activeTab?.urlString == BrowserStore.startPageURL }
     private var compact: Bool { store.barCompact && !editingAddress }
+    /// 真正缩小成小胶囊的状态（起始页不缩小，仍完整底栏）
+    private var barShrunk: Bool { compact && !isStartPage }
 
     var body: some View {
         // 布局原则（第二次底栏全坏后定版，不再改根布局）：
@@ -90,6 +92,8 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                         }
                         .padding(.trailing, 14).padding(.bottom, 8)
+                        // 缩小成小胶囊后按钮跟随下移贴近胶囊（只偏移视觉，不改 inset 高度）
+                        .offset(y: barShrunk ? 20 : 0)
                         .transition(.opacity)
                     }
                     bottomBar
@@ -167,60 +171,27 @@ struct ContentView: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: 底部栏（照抄 iOS 26 Safari：左圆形后退 + 中间胶囊地址栏 + 右圆形标签，悬浮毛玻璃）
-    @ViewBuilder
+    // MARK: 底部栏（照抄 iOS 26 Safari：左圆形后退 + 中间胶囊地址栏 + 右圆形标签）
+    // 完整栏与缩小小胶囊是同一组视图一体形变：滚动下滑时左右圆钮收缩淡出、
+    // 胶囊高度 50→34、宽度收拢到只包住域名、沉到容器底部，spring 动画过渡，
+    // 不硬切。容器仍由 safeAreaInset 承载、固定高度 60，网页不重新布局，
+    // 小胶囊视觉贴底但命中区 44pt 高且完整在安全区内，不进 home 手势区。
     private var bottomBar: some View {
-        // 固定高度 60：完整栏与小胶囊切换时 safeAreaInset 高度不变，
-        // 网页不因底栏收缩/恢复而重新布局跳动
-        Group {
-            if compact && !isStartPage {
-                compactCapsule
-                    .transition(.opacity)
-            } else {
-                fullBottomBar
-                    .transition(.opacity)
-            }
-        }
-        .frame(height: 60, alignment: .bottom)
-    }
-
-    /// 向下滚动后的小胶囊（仿 Safari）：只显域名，居中悬浮，半透明毛玻璃，点按恢复
-    private var compactCapsule: some View {
-        HStack(spacing: 5) {
-            if !isSecure {
-                Image(systemName: "lock.slash").font(.system(size: 10, weight: .semibold))
-            }
-            Text(displayHost)
-                .font(.system(size: 14, weight: .medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 16)
-        .frame(height: 36)
-        .frame(maxWidth: 230)
-        .contentShape(Capsule())
-        .glassCapsule()
-        .opacity(0.92)
-        .padding(.bottom, 4)
-        .accessibilityLabel("展开地址栏，当前网站 \(displayHost)")
-        .accessibilityAddTraits(.isButton)
-        // 点按恢复完整底栏；上滑进标签网格、左右滑切标签（统一跟手手势，见 barDragGesture）
-        .onTapGesture {
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { store.expandBar() }
-        }
-        .simultaneousGesture(barDragGesture)
-    }
-
-    private var fullBottomBar: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .bottom, spacing: barShrunk ? 0 : 10) {
             if !editingAddress {
                 circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
                     store.goBack()
                 }
+                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .opacity(barShrunk ? 0 : 1)
+                .scaleEffect(barShrunk ? 0.4 : 1, anchor: .bottom)
+                .clipped()
+                .allowsHitTesting(!barShrunk)
+                .accessibilityHidden(barShrunk)
             }
             addressCapsule
-                // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格（跟手+方向锁定）
+                // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格（方向锁定）；
+                // 缩小状态下同一手势保留，点按则恢复完整底栏
                 .simultaneousGesture(barDragGesture)
                 .contextMenu {
                     if !isStartPage {
@@ -251,17 +222,26 @@ struct ContentView: View {
                 Button("取消") { endEditing() }
                     .font(.system(size: 17))
                     .fixedSize()
+                    .frame(height: 50)
             } else {
                 circleButton(icon: "square.on.square", disabled: false) {
                     openTabs()
                 }
                 .accessibilityLabel("标签页")
+                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .opacity(barShrunk ? 0 : 1)
+                .scaleEffect(barShrunk ? 0.4 : 1, anchor: .bottom)
+                .clipped()
+                .allowsHitTesting(!barShrunk)
+                .accessibilityHidden(barShrunk)
                 .zIndex(2)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 4)
+        .padding(.horizontal, barShrunk ? 0 : 16)
+        // 完整栏底部留 4；小胶囊沉到容器最底（仍在安全区内）
+        .padding(.bottom, barShrunk ? 0 : 4)
+        .frame(height: 60, alignment: .bottom)
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: barShrunk)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
 
@@ -340,7 +320,7 @@ struct ContentView: View {
     }
 
     private var addressCapsule: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: barShrunk ? 4 : 8) {
             if editingAddress {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
@@ -439,25 +419,38 @@ struct ContentView: View {
                         .frame(width: 38, height: 38)
                         .background(Color.accentColor, in: Circle())
                 }
+                .frame(width: barShrunk ? 0 : 38, height: 38)
+                .opacity(barShrunk ? 0 : 1)
+                .scaleEffect(barShrunk ? 0.4 : 1)
+                .clipped()
+                .allowsHitTesting(!barShrunk)
+                .accessibilityHidden(barShrunk)
 
                 // 居中域名（点按编辑）：用 onTapGesture 而不是 Button，
                 // Button 的手势会和胶囊的 simultaneous DragGesture 抢夺，上滑进网格失效
                 HStack(spacing: 4) {
                         if !isStartPage && !isSecure {
                             Image(systemName: "lock.slash")
-                                .font(.system(size: 11))
+                                .font(.system(size: barShrunk ? 9 : 11, weight: .semibold))
                         }
                         Text(displayHost)
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.system(size: barShrunk ? 13 : 17, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     .foregroundStyle(isStartPage ? Color.secondary : Color.primary)
-                    .frame(maxWidth: .infinity)
+                    // 缩小时域名宽度封顶 150，胶囊只包住域名；完整栏撑满
+                    .frame(maxWidth: barShrunk ? 150 : .infinity)
                     .contentShape(Rectangle())
-                    .onTapGesture { beginEditing() }
+                    .onTapGesture {
+                        if barShrunk {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+                        } else {
+                            beginEditing()
+                        }
+                    }
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("地址栏，点按编辑")
+                    .accessibilityLabel(barShrunk ? "展开地址栏，当前网站 \(displayHost)" : "地址栏，点按编辑")
 
                 // 右侧刷新 / 停止
                 if !isStartPage {
@@ -471,15 +464,32 @@ struct ContentView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .frame(width: barShrunk ? 0 : 32, height: 32)
+                    .opacity(barShrunk ? 0 : 1)
+                    .scaleEffect(barShrunk ? 0.4 : 1)
+                    .clipped()
+                    .allowsHitTesting(!barShrunk)
+                    .accessibilityHidden(barShrunk)
                 } else {
                     Color.clear.frame(width: 32, height: 32)
                 }
             }
         }
-        .padding(.leading, editingAddress ? 12 : 6)
-        .padding(.trailing, 8)
-        .frame(height: 50)
+        .padding(.leading, editingAddress ? 12 : (barShrunk ? 12 : 6))
+        .padding(.trailing, barShrunk ? 12 : 8)
+        .frame(height: barShrunk ? 34 : 50)
         .glassCapsule()
+        .opacity(barShrunk ? 0.95 : 1)
+        // 缩小时宽度只包住内容（域名），完整栏横向撑满
+        .fixedSize(horizontal: barShrunk, vertical: false)
+        // 视觉 34 高贴底，命中区扩到 44 高（向上扩，不进 home 手势区）
+        .frame(height: barShrunk ? 44 : 50, alignment: .bottom)
+        .contentShape(Capsule())
+        .onTapGesture {
+            if barShrunk {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+            }
+        }
     }
 
     private var isSecure: Bool {

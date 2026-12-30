@@ -1599,8 +1599,11 @@ final class BrowserStore: NSObject, ObservableObject {
       function videoInfo(v){
         var r = {left:0, top:0, width:0, height:0};
         try { r = v.getBoundingClientRect(); } catch(e){}
+        var rawSrc = v.currentSrc || v.src || '';
+        // blob 播放：src 换成这个 video 晋升的直链，原生开的正是正在播的这个
+        var src = (rawSrc.indexOf('blob:') === 0 && promotedFor[rawSrc]) ? promotedFor[rawSrc] : rawSrc;
         return {
-          src: v.currentSrc || v.src || '',
+          src: src,
           page: location.href, title: document.title || '',
           currentTime: isFinite(v.currentTime) ? v.currentTime : 0,
           duration: isFinite(v.duration) ? v.duration : 0,

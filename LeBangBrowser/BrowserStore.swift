@@ -163,6 +163,16 @@ final class BrowserStore: NSObject, ObservableObject {
         captureSnapshot()
         newTab(urlString: url.absoluteString)
     }
+    /// 后台新标签打开：建标签但不切换当前页（长按菜单用）
+    func openInBackgroundTab(_ url: URL) {
+        if Self.isUserScriptURL(url) {
+            fetchScriptInstall(url: url, referer: activeTab?.urlString)
+            return
+        }
+        let t = BrowserTab(urlString: url.absoluteString)
+        tabs.append(t)
+        save()
+    }
     func setOpenLinksInNewTab(_ on: Bool) {
         openLinksInNewTab = on
         UserDefaults.standard.set(on, forKey: "openLinksInNewTab")
@@ -2437,6 +2447,11 @@ extension BrowserStore: WKUIDelegate {
                 guard let self else { return }
                 Task { @MainActor in self.openInNewTab(url) }
             }
+            let openBackground = UIAction(title: "在后台新标签页打开",
+                                          image: UIImage(systemName: "square.stack.3d.down.right")) { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in self.openInBackgroundTab(url) }
+            }
             let copy = UIAction(title: "复制链接", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.url = url
             }
@@ -2450,7 +2465,7 @@ extension BrowserStore: WKUIDelegate {
                     vc.present(sheet, animated: true)
                 }
             }
-            return UIMenu(title: url.absoluteString, children: [open, openNew, copy, share])
+            return UIMenu(title: url.absoluteString, children: [open, openNew, openBackground, copy, share])
         }
         completionHandler(config)
     }

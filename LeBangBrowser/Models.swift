@@ -245,6 +245,9 @@ final class FloatingWindow: ObservableObject, Identifiable {
     var controlsVisible = true
     static let rates: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
     let player: AVPlayer
+    private let headers: [String: String]
+    private let startTimeValue: Double
+    private var retryCount = 0
     private var statusObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
     private var loadedObservation: NSKeyValueObservation?
@@ -282,6 +285,8 @@ final class FloatingWindow: ObservableObject, Identifiable {
          aspectHint: CGFloat = 0) {
         self.url = url
         self.title = title
+        self.headers = headers
+        self.startTimeValue = startTime
         self.screenSize = screenSize
         self.openIndex = index
         let geo = Self.defaultGeometry(screen: screenSize, index: index, aspect: aspectHint)
@@ -299,24 +304,7 @@ final class FloatingWindow: ObservableObject, Identifiable {
         player.isMuted = startMuted
         player.volume = min(max(startVolume, 0), 1)
         player.automaticallyWaitsToMinimizeStalling = true
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if item.status == .readyToPlay { self.isReady = true; self.errorMessage = nil }
-                if item.status == .failed {
-                    let ext = self.url.pathExtension.lowercased()
-                    let hint = ["mpd","webm","flv"].contains(ext)
-                        ? "（AVPlayer 不支持 \(ext) 格式，换 m3u8/mp4 源）" : "（源可能已过期或防盗链）"
-                    self.errorMessage = "播放失败：\(item.error?.localizedDescription ?? "源不可用")\(hint)"
-                }
-            }
-        }
-        // 元数据到达拿到真实尺寸后，按原始比例修正默认高度（用户已手动调整则不动）
-        sizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
-            let ps = item.presentationSize
-            guard ps.width > 0, ps.height > 0 else { return }
-            Task { @MainActor in self?.applyVideoAspect(ps.width / ps.height) }
-        }
+        observe(item: item)
         failObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
@@ -329,9 +317,6 @@ final class FloatingWindow: ObservableObject, Identifiable {
                 self.isPlaying = false
                 if self.duration > 0 { self.currentTime = self.duration }
             }
-        }
-        loadedObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.updateTimes() }
         }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -352,6 +337,58 @@ final class FloatingWindow: ObservableObject, Identifiable {
         } else {
             player.playImmediately(atRate: rate)
         }
+    }
+    /// 给播放项挂状态/尺寸/缓冲观察；失败自动重试（多窗同站并发易被限流）
+    private func observe(item: AVPlayerItem) {
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if item.status == .readyToPlay { self.isReady = true; self.errorMessage = nil }
+                if item.status == .failed { self.handleFailure(item) }
+            }
+        }
+        sizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
+            let ps = item.presentationSize
+            guard ps.width > 0, ps.height > 0 else { return }
+            Task { @MainActor in self?.applyVideoAspect(ps.width / ps.height) }
+        }
+        loadedObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateTimes() }
+        }
+    }
+    private func handleFailure(_ item: AVPlayerItem) {
+        let ext = url.pathExtension.lowercased()
+        if ["mpd", "webm", "flv"].contains(ext) {
+            errorMessage = "播放失败：AVPlayer 不支持 \(ext) 格式，换 m3u8/mp4 源"
+            return
+        }
+        if retryCount < 3 {
+            retryCount += 1
+            errorMessage = "连接中…（重试 \(retryCount)/3）"
+            let delay = Double(retryCount) * 1.5
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                let asset = AVURLAsset(url: self.url,
+                                       options: ["AVURLAssetHTTPHeaderFieldsKey": self.headers])
+                let newItem = AVPlayerItem(asset: asset)
+                newItem.preferredForwardBufferDuration = 4
+                self.observe(item: newItem)
+                self.player.replaceCurrentItem(with: newItem)
+                if self.startTimeValue > 1, self.startTimeValue.isFinite {
+                    let t = CMTime(seconds: self.startTimeValue, preferredTimescale: 600)
+                    self.player.seek(to: t) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self, self.isPlaying else { return }
+                            self.player.playImmediately(atRate: self.rate)
+                        }
+                    }
+                } else {
+                    self.player.playImmediately(atRate: self.rate)
+                }
+            }
+            return
+        }
+        errorMessage = "播放失败：\(item.error?.localizedDescription ?? "源不可用")（源可能已过期或防盗链）"
     }
     /// 刷新进度/时长/缓冲/直播判定；拖动进度条时不覆盖当前时间显示
     func updateTimes() {

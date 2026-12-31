@@ -935,8 +935,12 @@ struct SwipeCloseCard<Content: View>: View {
     @State private var closing = false
     var body: some View {
         content
-            .offset(x: dragX)
-            .opacity(closing ? 0.0 : 1.0 - min(Double(abs(dragX)) / 320.0, 0.35))
+            .offset(x: dragX, y: Double(abs(dragX)) * 0.04)
+            .rotationEffect(.degrees(Double(dragX) / 22.0))
+            .scaleEffect(1.0 - min(Double(abs(dragX)) / 1400.0, 0.06))
+            .shadow(color: .black.opacity(0.18), radius: min(abs(dragX) / 6.0, 22.0), y: 8)
+            .opacity(closing ? 0.0 : 1.0 - min(Double(abs(dragX)) / 380.0, 0.3))
+            .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.86), value: dragX)
             .gesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { v in
@@ -947,11 +951,11 @@ struct SwipeCloseCard<Content: View>: View {
                         let x = v.translation.width
                         let vx = v.predictedEndTranslation.width
                         if abs(x) > 90 || abs(vx) > 220 {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                dragX = x >= 0 ? 520 : -520
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
+                                dragX = x >= 0 ? 620 : -620
                                 closing = true
                             }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { onClose() }
                         } else {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { dragX = 0 }
                         }
@@ -1009,6 +1013,7 @@ struct TabsGridView: View {
                                 tabCard(tab)
                             }
                         }
+                        .animation(.spring(response: 0.42, dampingFraction: 0.88), value: filteredTabs.map(\.id))
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 88)

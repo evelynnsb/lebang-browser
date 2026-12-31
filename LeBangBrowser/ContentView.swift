@@ -940,7 +940,7 @@ struct SwipeCloseCard<Content: View>: View {
             .scaleEffect(1.0 - min(Double(abs(dragX)) / 1400.0, 0.06))
             .shadow(color: .black.opacity(0.18), radius: min(abs(dragX) / 6.0, 22.0), y: 8)
             .opacity(closing ? 0.0 : 1.0 - min(Double(abs(dragX)) / 380.0, 0.3))
-            .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.86), value: dragX)
+            // 跟手阶段不加动画：dragX 直接赋值，手指到哪卡片到哪；动画只在松手时用
             .gesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { v in

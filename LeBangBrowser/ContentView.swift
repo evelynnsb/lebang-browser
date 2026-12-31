@@ -936,7 +936,7 @@ struct SwipeCloseCard<Content: View>: View {
     var body: some View {
         content
             .offset(x: dragX)
-            .opacity(closing ? 0 : 1 - min(abs(dragX) / 320, 0.35))
+            .opacity(closing ? 0.0 : 1.0 - min(Double(abs(dragX)) / 320.0, 0.35))
             .gesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { v in

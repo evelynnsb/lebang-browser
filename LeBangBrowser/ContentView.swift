@@ -922,6 +922,40 @@ struct ShareSheet: UIViewControllerRepresentable {
 }
 
 // MARK: - 标签页网格（原生 Safari 样式：浅灰蓝渐变 + 快照卡 + 卡下标题 + 悬浮底栏）
+
+/// Safari 标签网格：左右滑动卡片关闭（滑过阈值飞出关闭，没过回弹）
+struct SwipeCloseCard<Content: View>: View {
+    let onClose: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var dragX: CGFloat = 0
+    @State private var closing = false
+    var body: some View {
+        content()
+            .offset(x: dragX)
+            .opacity(closing ? 0 : 1 - min(abs(dragX) / 320, 0.35))
+            .gesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { v in
+                        guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                        dragX = v.translation.width
+                    }
+                    .onEnded { v in
+                        let x = v.translation.width
+                        let vx = v.predictedEndTranslation.width
+                        if abs(x) > 90 || abs(vx) > 220 {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                dragX = x >= 0 ? 520 : -520
+                                closing = true
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
+                        } else {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { dragX = 0 }
+                        }
+                    }
+            )
+    }
+}
+
 struct TabsGridView: View {
     @EnvironmentObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
@@ -1079,6 +1113,12 @@ struct TabsGridView: View {
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {
+        SwipeCloseCard(onClose: {
+            withAnimation(.easeInOut(duration: 0.2)) { store.closeTab(tab.id) }
+        }) { tabCardContent(tab) }
+    }
+
+    private func tabCardContent(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == store.activeTabID
         let isStart = tab.urlString == BrowserStore.startPageURL
         let displayTitle = isStart ? "起始页"

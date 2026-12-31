@@ -941,8 +941,8 @@ struct SwipeCloseCard<Content: View>: View {
             .shadow(color: .black.opacity(0.18), radius: min(abs(dragX) / 6.0, 22.0), y: 8)
             .opacity(closing ? 0.0 : 1.0 - min(Double(abs(dragX)) / 380.0, 0.3))
             // 跟手阶段不加动画：dragX 直接赋值，手指到哪卡片到哪；动画只在松手时用
-            .gesture(
-                DragGesture(minimumDistance: 14)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6)
                     .onChanged { v in
                         guard abs(v.translation.width) > abs(v.translation.height) else { return }
                         dragX = v.translation.width
@@ -950,7 +950,7 @@ struct SwipeCloseCard<Content: View>: View {
                     .onEnded { v in
                         let x = v.translation.width
                         let vx = v.predictedEndTranslation.width
-                        if abs(x) > 90 || abs(vx) > 220 {
+                        if abs(x) > 110 || abs(vx) > 420 {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
                                 dragX = x >= 0 ? 620 : -620
                                 closing = true
@@ -1013,7 +1013,6 @@ struct TabsGridView: View {
                                 tabCard(tab)
                             }
                         }
-                        .animation(.spring(response: 0.42, dampingFraction: 0.88), value: filteredTabs.map(\.id))
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 88)

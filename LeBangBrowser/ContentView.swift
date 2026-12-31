@@ -926,11 +926,15 @@ struct ShareSheet: UIViewControllerRepresentable {
 /// Safari 标签网格：左右滑动卡片关闭（滑过阈值飞出关闭，没过回弹）
 struct SwipeCloseCard<Content: View>: View {
     let onClose: () -> Void
-    @ViewBuilder let content: () -> Content
+    let content: Content
+    init(onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.onClose = onClose
+        self.content = content()
+    }
     @State private var dragX: CGFloat = 0
     @State private var closing = false
     var body: some View {
-        content()
+        content
             .offset(x: dragX)
             .opacity(closing ? 0 : 1 - min(abs(dragX) / 320, 0.35))
             .gesture(

@@ -66,7 +66,19 @@ final class BrowserStore: NSObject, ObservableObject {
     private var popoutCandidates: [PlayingVideoInfo] = []
     private var popoutCollecting = false
     @Published var loadError: String?
-    @Published var barCompact = false
+    @Published var barCompact = false {
+        didSet {
+            // 胶囊沉底后网页底部上抬：缩小覆盖高度变小，底部内边距同步减小，
+            // 页面尾部按钮露出来可点；展开恢复。动画跟底栏 spring 同步感
+            guard oldValue != barCompact, let sv = activeWebView?.scrollView else { return }
+            let target: CGFloat = barCompact ? 16 : 66
+            UIView.animate(withDuration: 0.38, delay: 0,
+                           options: [.curveEaseOut, .allowUserInteraction]) {
+                sv.contentInset.bottom = target
+                sv.verticalScrollIndicatorInsets.bottom = target
+            }
+        }
+    }
     static let startPageURL = "about:home"
     // 底栏收缩的滚动跟踪：累积同方向位移再判定，逐帧小增量不会漏触发
     private var lastScrollY: CGFloat = 0
@@ -337,19 +349,20 @@ final class BrowserStore: NSObject, ObservableObject {
                 let topInset = sv.adjustedContentInset.top
                 let dragging = sv.isDragging || sv.isDecelerating
                 let velocityY = sv.panGestureRecognizer.velocity(in: sv).y
+                let maxY = sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom
                 // contentOffset KVO 在主线程触发：同步处理，不要每帧派一个 Task
                 // （滚动时上百个 Task 排队，累积位移判定会被延迟/打乱，底栏不缩小）
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
                         guard let self, let w, w === self.activeWebView else { return }
                         self.handleScroll(y: y, topInset: topInset,
-                                          dragging: dragging, velocityY: velocityY)
+                                          dragging: dragging, velocityY: velocityY, maxY: maxY)
                     }
                 } else {
                     Task { @MainActor in
                         guard let self, let w, w === self.activeWebView else { return }
                         self.handleScroll(y: y, topInset: topInset,
-                                          dragging: dragging, velocityY: velocityY)
+                                          dragging: dragging, velocityY: velocityY, maxY: maxY)
                     }
                 }
             })
@@ -405,7 +418,7 @@ final class BrowserStore: NSObject, ObservableObject {
     /// 仿 Safari：向下滚动收成小胶囊，向上滚动/回顶部恢复。
     /// 旧实现要求单帧位移 >8pt，滚动事件逐帧只有几 pt，永远不触发——
     /// 这里累积同方向位移（防抖阈值），并结合 pan 速度判断方向。
-    private func handleScroll(y: CGFloat, topInset: CGFloat, dragging: Bool, velocityY: CGFloat) {
+    private func handleScroll(y: CGFloat, topInset: CGFloat, dragging: Bool, velocityY: CGFloat, maxY: CGFloat) {
         let topY = -topInset
         let delta = y - lastScrollY
         lastScrollY = y
@@ -440,9 +453,13 @@ final class BrowserStore: NSObject, ObservableObject {
                 scrollAccum = 0; scrollAnchorY = y
             }
         } else {
-            // 向上滚累积 >36pt → 恢复；快速上甩更灵敏
-            let threshold: CGFloat = velocityY > 700 ? -16 : -28
-            if cooledDown, scrollAccum < threshold {
+            // 页面已到底部（含松手回弹）：回弹的负位移不是用户下滑，
+            // 不展开——之前松手就弹回完整栏挡按钮就是这个
+            if y >= maxY - 2 { scrollAccum = 0; scrollAnchorY = y; return }
+            // 向下滚（内容上移方向反转）累积 >64pt 才恢复，松手保持缩小；
+            // 快速下甩阈值 40pt；且距上次切换至少 0.6s
+            let threshold: CGFloat = velocityY > 700 ? -40 : -64
+            if Date().timeIntervalSince(lastBarToggle) > 0.6, scrollAccum < threshold {
                 barCompact = false
                 lastBarToggle = Date()
                 scrollAccum = 0; scrollAnchorY = y

@@ -31,7 +31,7 @@ struct ContentView: View {
     }
     /// 小胶囊视觉下沉量：沉入 home indicator 区，胶囊底边贴近物理底边（留 5pt）。
     /// 只偏移视觉，命中区用反向偏移的透明层留在安全区内（见 addressCapsule）。
-    private var shrinkDrop: CGFloat { max(0, bottomSafeInset - 2) }
+    private var shrinkDrop: CGFloat { max(0, bottomSafeInset - 5) }
 
     var body: some View {
         // 布局原则（第二次底栏全坏后定版，不再改根布局）：
@@ -107,7 +107,7 @@ struct ContentView: View {
                         }
                         .padding(.trailing, 14).padding(.bottom, 8)
                         // 缩小成小胶囊后按钮跟随下移贴近已沉底的胶囊（只偏移视觉，不改 inset 高度）
-                        .offset(y: barShrunk ? 38 : 0)
+                        .offset(y: barShrunk ? 16 : 0)
                         .transition(.opacity)
                     }
                     if editingAddress && !addressSuggestions.isEmpty {
@@ -193,18 +193,20 @@ struct ContentView: View {
     // 不硬切。容器仍由 safeAreaInset 承载、固定高度 60，网页不重新布局，
     // 小胶囊视觉贴底但命中区 44pt 高且完整在安全区内，不进 home 手势区。
     private var bottomBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
+        HStack(alignment: .bottom, spacing: barShrunk ? 0 : 10) {
             if !editingAddress {
                 circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
                     store.goBack()
                 }
-                .frame(width: 50, height: 50)
+                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .clipped()
                 .opacity(barShrunk ? 0 : 1)
                 .scaleEffect(barShrunk ? 0.3 : 1, anchor: .bottom)
                 .allowsHitTesting(!barShrunk)
                 .accessibilityHidden(barShrunk)
             }
             addressCapsule
+                .frame(maxWidth: barShrunk ? 240 : .infinity)
                 // 仿 Safari：地址栏左右滑切换标签，上滑进标签网格（方向锁定）；
                 // 缩小状态下同一手势保留，点按则恢复完整底栏
                 .simultaneousGesture(barDragGesture)
@@ -243,7 +245,8 @@ struct ContentView: View {
                     openTabs()
                 }
                 .accessibilityLabel("标签页")
-                .frame(width: 50, height: 50)
+                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .clipped()
                 .opacity(barShrunk ? 0 : 1)
                 .scaleEffect(barShrunk ? 0.3 : 1, anchor: .bottom)
                 .allowsHitTesting(!barShrunk)
@@ -251,15 +254,13 @@ struct ContentView: View {
                 .zIndex(2)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, barShrunk ? 0 : 16)
         .padding(.bottom, 0)
-        .frame(height: 60, alignment: .bottom)
-        // 形变只用 transform（scale/offset/opacity），不改 frame/padding/字号，
-        // 避免动画每帧重排版+毛玻璃重绘，这是不流畅的主因。
-        // 缩小：整栏以底边中心为锚缩到约 34pt 高，视觉沉到距物理底边 2pt；
-        // 布局盒子仍在安全区内，命中区不进 home 手势区。
-        .scaleEffect(x: barShrunk ? 0.66 : 1, y: barShrunk ? 0.68 : 1, anchor: .bottom)
-        .offset(y: barShrunk ? shrinkDrop : (editingAddress ? 0 : 6))
+        .frame(height: barShrunk ? 44 : 60, alignment: .bottom)
+        // 缩小：左右圆钮宽度收0淡出，胶囊本身变小（高34/宽≤240）并下沉
+        // 到距物理底边约5pt；不整栏缩放（上一版压扁成蓝条）。一条 spring
+        // 驱动，只动画底栏自身布局，网页靠 contentInset 上抬不重排。
+        .offset(y: (barShrunk || editingAddress) ? 0 : 6)
         .animation(.spring(response: 0.38, dampingFraction: 0.92), value: barShrunk)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
@@ -439,7 +440,8 @@ struct ContentView: View {
                         .frame(width: 38, height: 38)
                         .background(Color.accentColor, in: Circle())
                 }
-                .frame(width: 38, height: 38)
+                .frame(width: barShrunk ? 0 : 38, height: 38)
+                .clipped()
                 .opacity(barShrunk ? 0 : 1)
                 .allowsHitTesting(!barShrunk)
                 .accessibilityHidden(barShrunk)
@@ -449,10 +451,10 @@ struct ContentView: View {
                 HStack(spacing: 4) {
                         if !isStartPage && !isSecure {
                             Image(systemName: "lock.slash")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: barShrunk ? 9 : 11, weight: .semibold))
                         }
                         Text(displayHost)
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.system(size: barShrunk ? 13 : 17, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -483,7 +485,8 @@ struct ContentView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .frame(width: 32, height: 32)
+                    .frame(width: barShrunk ? 0 : 32, height: 32)
+                    .clipped()
                     .opacity(barShrunk ? 0 : 1)
                     .allowsHitTesting(!barShrunk)
                     .accessibilityHidden(barShrunk)
@@ -492,9 +495,9 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(.leading, editingAddress ? 12 : 6)
-        .padding(.trailing, 8)
-        .frame(height: 50)
+        .padding(.leading, editingAddress ? 12 : (barShrunk ? 12 : 6))
+        .padding(.trailing, barShrunk ? 12 : 8)
+        .frame(height: barShrunk ? 34 : 50)
         .glassCapsule()
         .contentShape(Capsule())
         .onTapGesture {
@@ -502,6 +505,21 @@ struct ContentView: View {
                 withAnimation(.spring(response: 0.38, dampingFraction: 0.92)) { store.expandBar() }
             }
         }
+        // 命中层：胶囊视觉沉到物理底边附近（home 手势区），点按靠这层
+        // 反向偏移留在安全区内的透明层触发；宽度只有胶囊宽，不挡页面两侧按钮
+        .overlay {
+            if barShrunk {
+                Color.clear
+                    .frame(height: 48)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.92)) { store.expandBar() }
+                    }
+                    .simultaneousGesture(barDragGesture)
+                    .offset(y: -shrinkDrop)
+            }
+        }
+        .offset(y: barShrunk ? shrinkDrop : 0)
     }
 
     // MARK: 地址输入建议（仿 Safari：书签优先 + 历史，按标题/域名匹配）

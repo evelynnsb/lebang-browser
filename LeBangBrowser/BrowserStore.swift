@@ -1470,8 +1470,16 @@ final class BrowserStore: NSObject, ObservableObject {
         return out;
       }
       // blob 播放时从候选池晋升一条直链：最新一批优先，批内 m3u8 优先、靠前优先
+      function sweepPerformance(){
+        try {
+          performance.getEntriesByType('resource').forEach(function(e){
+            if (/\.(m3u8|mp4)(\?|$)/i.test(e.name)) bufferCandidate(e.name, null, ++batchSeq, 0);
+          });
+        } catch(e){}
+      }
       function maybePromote(v){
         try {
+          sweepPerformance();
           var src = v.currentSrc || v.src || '';
           if (src.indexOf('blob:') !== 0 || promotedFor[src]) return;
           var best = null;
@@ -1525,8 +1533,9 @@ final class BrowserStore: NSObject, ObservableObject {
                 if (k) bufferCandidate(resp.url || url, k, ++batchSeq, 0);
                 // 只扫可能藏播放地址的响应：接口 JSON / 播放列表。
                 // HTML/JS/CSS 响应 clone+读全文是纯浪费（每页几十个请求）
-                if (/json|mpegurl|dash/i.test(ct)) {
+                if (/json|mpegurl|dash|text|octet/i.test(ct)) {
                   resp.clone().text().then(function(t){
+                    if (t && t.indexOf('#EXTM3U') !== -1) bufferCandidate(resp.url || url, 'm3u8', ++batchSeq, 0);
                     if (t && t.length < 512000) scanTextCandidates(t);
                     playingVideos().forEach(maybePromote);
                   }).catch(function(){});
@@ -1556,8 +1565,10 @@ final class BrowserStore: NSObject, ObservableObject {
               var k = kindOfContentType(ct);
               if (k) bufferCandidate(xhr.responseURL || xhr.__lebangURL, k, ++batchSeq, 0);
               if (!xhr.responseType || xhr.responseType === 'text') {
+                if (xhr.responseText && xhr.responseText.indexOf('#EXTM3U') !== -1)
+                  bufferCandidate(xhr.responseURL || xhr.__lebangURL, 'm3u8', ++batchSeq, 0);
                 if (xhr.responseText && xhr.responseText.length < 512000 &&
-                    /json|mpegurl|dash/i.test(ct)) scanTextCandidates(xhr.responseText);
+                    /json|mpegurl|dash|text|octet/i.test(ct)) scanTextCandidates(xhr.responseText);
               } else if (xhr.responseType === 'json' && xhr.response) {
                 scanTextCandidates(JSON.stringify(xhr.response));
               }

@@ -113,6 +113,9 @@ struct FloatingPlayerView: View {
             if visible { window.updateTimes() }
         }
         .onDisappear { hideTask?.cancel() }
+        .onChange(of: window.errorMessage) { _, err in
+            if err != nil { hideTask?.cancel(); showControls = true }
+        }
         .onChange(of: window.isPlaying) { _, playing in
             // 暂停保持显示；恢复播放重新计时
             if playing { scheduleHide() } else {
@@ -344,6 +347,7 @@ private struct FloatingVideoArea: View, Equatable {
                     .padding(10)
                     .frame(width: window.size.width, height: videoHeight)
                     .background(Color.black.opacity(0.75))
+                    .allowsHitTesting(false)
             } else if !window.isReady {
                 // 加载圈随控制栏显隐：隐藏时小窗只剩纯视频画面
                 ProgressView().tint(.white)
@@ -652,6 +656,9 @@ struct FullscreenPlayerView: View {
         .statusBarHidden(true)
         .onAppear { scheduleHide() }
         .onDisappear { hideTask?.cancel() }
+        .onChange(of: window.errorMessage) { _, err in
+            if err != nil { hideTask?.cancel(); showControls = true }
+        }
         .onChange(of: window.isPlaying) { _, playing in
             if playing { scheduleHide() } else {
                 hideTask?.cancel()

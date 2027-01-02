@@ -31,7 +31,7 @@ struct ContentView: View {
     }
     /// 小胶囊视觉下沉量：沉入 home indicator 区，胶囊底边贴近物理底边（留 5pt）。
     /// 只偏移视觉，命中区用反向偏移的透明层留在安全区内（见 addressCapsule）。
-    private var shrinkDrop: CGFloat { max(0, bottomSafeInset - 5) }
+    private var shrinkDrop: CGFloat { max(0, bottomSafeInset - 2) }
 
     var body: some View {
         // 布局原则（第二次底栏全坏后定版，不再改根布局）：
@@ -110,11 +110,13 @@ struct ContentView: View {
                         .offset(y: barShrunk ? 38 : 0)
                         .transition(.opacity)
                     }
+                    if editingAddress && !addressSuggestions.isEmpty {
+                        suggestionsList
+                    }
                     bottomBar
                 }
                 .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.sniffedVideos.count)
                 .animation(.spring(response: 0.36, dampingFraction: 0.88), value: store.pageVideoPlaying)
-                .animation(.spring(response: 0.36, dampingFraction: 0.88), value: compact)
             }
         }
         .animation(.spring(response: 0.42, dampingFraction: 0.88), value: showTabs)
@@ -191,15 +193,14 @@ struct ContentView: View {
     // 不硬切。容器仍由 safeAreaInset 承载、固定高度 60，网页不重新布局，
     // 小胶囊视觉贴底但命中区 44pt 高且完整在安全区内，不进 home 手势区。
     private var bottomBar: some View {
-        HStack(alignment: .bottom, spacing: barShrunk ? 0 : 10) {
+        HStack(alignment: .bottom, spacing: 10) {
             if !editingAddress {
                 circleButton(icon: "chevron.left", disabled: !store.canGoBack) {
                     store.goBack()
                 }
-                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .frame(width: 50, height: 50)
                 .opacity(barShrunk ? 0 : 1)
-                .scaleEffect(barShrunk ? 0.4 : 1, anchor: .bottom)
-                .clipped()
+                .scaleEffect(barShrunk ? 0.3 : 1, anchor: .bottom)
                 .allowsHitTesting(!barShrunk)
                 .accessibilityHidden(barShrunk)
             }
@@ -242,22 +243,24 @@ struct ContentView: View {
                     openTabs()
                 }
                 .accessibilityLabel("标签页")
-                .frame(width: barShrunk ? 0 : 50, height: 50)
+                .frame(width: 50, height: 50)
                 .opacity(barShrunk ? 0 : 1)
-                .scaleEffect(barShrunk ? 0.4 : 1, anchor: .bottom)
-                .clipped()
+                .scaleEffect(barShrunk ? 0.3 : 1, anchor: .bottom)
                 .allowsHitTesting(!barShrunk)
                 .accessibilityHidden(barShrunk)
                 .zIndex(2)
             }
         }
-        .padding(.horizontal, barShrunk ? 0 : 16)
+        .padding(.horizontal, 16)
         .padding(.bottom, 0)
         .frame(height: 60, alignment: .bottom)
-        // 完整栏视觉再下沉 6pt 贴近底部（按钮底边仍在安全区内大半，可点优先）；
-        // 小胶囊的下沉在 addressCapsule 内单独做（沉到物理底边附近）
-        .offset(y: (barShrunk || editingAddress) ? 0 : 6)
-        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: barShrunk)
+        // 形变只用 transform（scale/offset/opacity），不改 frame/padding/字号，
+        // 避免动画每帧重排版+毛玻璃重绘，这是不流畅的主因。
+        // 缩小：整栏以底边中心为锚缩到约 34pt 高，视觉沉到距物理底边 2pt；
+        // 布局盒子仍在安全区内，命中区不进 home 手势区。
+        .scaleEffect(x: barShrunk ? 0.66 : 1, y: barShrunk ? 0.68 : 1, anchor: .bottom)
+        .offset(y: barShrunk ? shrinkDrop : (editingAddress ? 0 : 6))
+        .animation(.spring(response: 0.38, dampingFraction: 0.92), value: barShrunk)
         .animation(.spring(response: 0.36, dampingFraction: 0.88), value: editingAddress)
     }
 
@@ -337,7 +340,7 @@ struct ContentView: View {
     }
 
     private var addressCapsule: some View {
-        HStack(spacing: barShrunk ? 4 : 8) {
+        HStack(spacing: 8) {
             if editingAddress {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
@@ -436,10 +439,8 @@ struct ContentView: View {
                         .frame(width: 38, height: 38)
                         .background(Color.accentColor, in: Circle())
                 }
-                .frame(width: barShrunk ? 0 : 38, height: 38)
+                .frame(width: 38, height: 38)
                 .opacity(barShrunk ? 0 : 1)
-                .scaleEffect(barShrunk ? 0.4 : 1)
-                .clipped()
                 .allowsHitTesting(!barShrunk)
                 .accessibilityHidden(barShrunk)
 
@@ -448,22 +449,21 @@ struct ContentView: View {
                 HStack(spacing: 4) {
                         if !isStartPage && !isSecure {
                             Image(systemName: "lock.slash")
-                                .font(.system(size: barShrunk ? 9 : 11, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                         }
                         Text(displayHost)
-                            .font(.system(size: barShrunk ? 13 : 17, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     .foregroundStyle(isStartPage ? Color.secondary : Color.primary)
                     // 透明底栏上文字淡光晕，深色网页上也看得清
                     .shadow(color: Color(.systemBackground).opacity(0.65), radius: 2)
-                    // 缩小时域名宽度封顶 150，胶囊只包住域名；完整栏撑满
-                    .frame(maxWidth: barShrunk ? 150 : .infinity)
+                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         if barShrunk {
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.92)) { store.expandBar() }
                         } else {
                             beginEditing()
                         }
@@ -483,10 +483,8 @@ struct ContentView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .frame(width: barShrunk ? 0 : 32, height: 32)
+                    .frame(width: 32, height: 32)
                     .opacity(barShrunk ? 0 : 1)
-                    .scaleEffect(barShrunk ? 0.4 : 1)
-                    .clipped()
                     .allowsHitTesting(!barShrunk)
                     .accessibilityHidden(barShrunk)
                 } else {
@@ -494,36 +492,82 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(.leading, editingAddress ? 12 : (barShrunk ? 12 : 6))
-        .padding(.trailing, barShrunk ? 12 : 8)
-        .frame(height: barShrunk ? 34 : 50)
+        .padding(.leading, editingAddress ? 12 : 6)
+        .padding(.trailing, 8)
+        .frame(height: 50)
         .glassCapsule()
-        // 缩小时宽度只包住内容（域名），完整栏横向撑满
-        .fixedSize(horizontal: barShrunk, vertical: false)
-        .frame(height: barShrunk ? 44 : 50, alignment: .bottom)
         .contentShape(Capsule())
         .onTapGesture {
             if barShrunk {
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.92)) { store.expandBar() }
             }
         }
-        // 缩小命中层：透明、56pt 高，反向偏移留在安全区内。
-        // 视觉胶囊下沉到物理底边附近后，最底部触摸可能被 home 手势截走，
-        // 点按恢复/上滑/横滑靠这层在安全区内的上半部分触发。
-        .overlay {
-            if barShrunk {
-                Color.clear
-                    .frame(height: 56)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { store.expandBar() }
+    }
+
+    // MARK: 地址输入建议（仿 Safari：书签优先 + 历史，按标题/域名匹配）
+    private struct AddressSuggestion: Identifiable {
+        let id: String
+        let title: String
+        let urlString: String
+        let isBookmark: Bool
+    }
+    private var addressSuggestions: [AddressSuggestion] {
+        let q = addressText.trimmingCharacters(in: .whitespaces).lowercased()
+        guard q.count >= 1, !q.contains("://"), !q.contains(" ") else { return [] }
+        var seen = Set<String>()
+        var out: [AddressSuggestion] = []
+        func consider(title: String, url: String, bookmark: Bool) {
+            guard out.count < 6, !seen.contains(url) else { return }
+            let host = (URL(string: url)?.host ?? "").lowercased()
+            let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            guard bare.hasPrefix(q) || host.contains(q)
+                    || title.lowercased().contains(q) || url.lowercased().contains(q)
+            else { return }
+            seen.insert(url)
+            out.append(AddressSuggestion(id: url, title: title.isEmpty ? bare : title,
+                                         urlString: url, isBookmark: bookmark))
+        }
+        // 域名开头匹配排最前
+        for b in store.bookmarks where (URL(string: b.urlString)?.host ?? "").lowercased().contains(q) {
+            consider(title: b.title, url: b.urlString, bookmark: true)
+        }
+        for h in store.history { consider(title: h.title, url: h.urlString, bookmark: false) }
+        for b in store.bookmarks { consider(title: b.title, url: b.urlString, bookmark: true) }
+        return out
+    }
+    private var suggestionsList: some View {
+        VStack(spacing: 0) {
+            ForEach(addressSuggestions) { s in
+                Button {
+                    endEditing()
+                    store.navigate(s.urlString)
+                } label: {
+                    HStack(spacing: 10) {
+                        FaviconView(title: s.title, urlString: s.urlString, size: 28)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(s.title).font(.subheadline).lineLimit(1)
+                            Text(URL(string: s.urlString)?.host ?? s.urlString)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if s.isBookmark {
+                            Image(systemName: "bookmark.fill")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
-                    .offset(y: -shrinkDrop)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if s.id != addressSuggestions.last?.id { Divider().padding(.leading, 52) }
             }
         }
-        // 小胶囊视觉吸到屏幕最下方：下沉 shrinkDrop，底边距物理底边约 5pt；
-        // 形变动画中同步下沉/回升（bottomBar 的 animation(value: barShrunk) 驱动）
-        .offset(y: barShrunk ? shrinkDrop : 0)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .padding(.horizontal, 16).padding(.bottom, 8)
+        .transition(.opacity)
     }
 
     private var isSecure: Bool {

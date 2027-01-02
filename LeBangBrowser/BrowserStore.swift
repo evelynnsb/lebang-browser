@@ -822,7 +822,7 @@ final class BrowserStore: NSObject, ObservableObject {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { return "读不到文件" }
         let name = url.lastPathComponent.lowercased()
-        if name.hasSuffix(".js") {
+        if name.hasSuffix(".js") || name.hasSuffix(".txt") {
             guard let code = String(data: data, encoding: .utf8), !code.isEmpty else { return "不是文本脚本" }
             var script = UserScript(code: code)
             if UserScript.parsedName(code) == nil {

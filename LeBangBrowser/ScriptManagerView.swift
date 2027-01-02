@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 struct ScriptManagerView: View {
     @EnvironmentObject var store: BrowserStore
@@ -81,11 +82,13 @@ struct ScriptManagerView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
-            .fileImporter(isPresented: $importing,
-                          allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let u = urls.first {
-                    importMessage = store.importScriptFile(u)
+            // fileImporter 的 [.item] 在 iOS 上仍把 .js 置灰选不了；
+            // 改用 UIDocumentPicker + asCopy + .data，任何文件都能选，拿到的是副本
+            .sheet(isPresented: $importing) {
+                ScriptDocumentPicker { url in
+                    importMessage = store.importScriptFile(url)
                 }
+                .ignoresSafeArea()
             }
             .alert("导入", isPresented: Binding(get: { importMessage != nil },
                                                set: { if !$0 { importMessage = nil } })) {
@@ -213,6 +216,38 @@ struct ScriptInstallView: View {
                     .bold()
                 }
             }
+        }
+    }
+}
+
+
+/// 文档选择器：.data 保证 .js/.user.js/.txt/.zip 都可选，asCopy 复制到沙盒免权限问题
+struct ScriptDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    @Environment(\.dismiss) var dismiss
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        var types: [UTType] = [.data, .item, .text, .plainText, .zip]
+        if let js = UTType(filenameExtension: "js") { types.append(js) }
+        if let txt = UTType(filenameExtension: "txt") { types.append(txt) }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: ScriptDocumentPicker
+        init(_ parent: ScriptDocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { parent.onPick(url) }
+            parent.dismiss()
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.dismiss()
         }
     }
 }

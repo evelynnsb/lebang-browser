@@ -82,7 +82,7 @@ struct ScriptManagerView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .fileImporter(isPresented: $importing,
-                          allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                          allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 if case .success(let urls) = result, let u = urls.first {
                     importMessage = store.importScriptFile(u)
                 }
